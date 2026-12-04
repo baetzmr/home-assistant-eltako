@@ -14,8 +14,8 @@ from eltakobus.message import ESP2Message, EltakoPoll
 from eltakobus.util import AddressExpression, b2s
 from eltakobus.eep import EEP
 
-from homeassistant.core import HomeAssistant
-from homeassistant.const import CONF_MAC
+from homeassistant.core import HomeAssistant, Event, callback
+from homeassistant.const import CONF_MAC, EVENT_HOMEASSISTANT_STOP
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, dispatcher_send
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceRegistry
@@ -49,7 +49,16 @@ class EnOceanGateway:
                 dev_id: int, dev_type: GatewayDeviceType, serial_path: str, baud_rate: int, port: int, base_id: AddressExpression, dev_name: str, auto_reconnect: bool=True, message_delay:float=None,
                 config_entry: ConfigEntry = None):
         """Initialize the Eltako gateway."""
-        self._loop = asyncio.get_event_loop()
+        # The serial callbacks run in the reader thread of the library and
+        # hand their work over to this loop. hass.loop instead of
+        # asyncio.get_event_loop(): the latter is deprecated without a running
+        # loop (Python 3.12+) and always resolves to hass.loop here anyway.
+        self._loop = hass.loop
+        # Set once HA is shutting down or the gateway was unloaded. Telegrams
+        # arriving afterwards are dropped instead of being handed to a loop
+        # which is about to close ("RuntimeError: Event loop is closed").
+        self._stopping = False
+        self._ha_stop_unsub = None
         self._bus_task = None
         self.baud_rate = baud_rate
         self._auto_reconnect = auto_reconnect
@@ -83,21 +92,52 @@ class EnOceanGateway:
         self._connection_state_handler = handler
         self._fire_connection_state_changed_event(self._bus.is_active())
 
+    # ------------------------------------------------------------------
+    # Thread -> event loop hand-over (safe during shutdown)
+    # ------------------------------------------------------------------
+
+    def _loop_available(self) -> bool:
+        """True while work may still be handed over to the HA event loop."""
+        loop = self._loop
+        return not self._stopping and loop is not None and not loop.is_closed()
+
+    def _run_coroutine_in_loop(self, coro) -> None:
+        """Schedule `coro` in the HA event loop from any thread.
+
+        During shutdown the loop may already be closed (or close between the
+        check and the call). The coroutine is then closed without running so
+        no "coroutine was never awaited" warning is produced.
+        """
+        if not self._loop_available():
+            coro.close()
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except RuntimeError as e:
+            coro.close()
+            LOGGER.debug("[Gateway] [Id: %s] Event loop not available anymore: %s", self.dev_id, e)
+
+    def _call_soon_in_loop(self, func, *args) -> None:
+        """Run `func(*args)` in the HA event loop from any thread (shutdown-safe)."""
+        if not self._loop_available():
+            return
+        try:
+            self._loop.call_soon_threadsafe(func, *args)
+        except RuntimeError as e:
+            LOGGER.debug("[Gateway] [Id: %s] Event loop not available anymore: %s", self.dev_id, e)
+
     def _fire_connection_state_changed_event(self, status):
+        # Called by the library as status handler directly from its thread.
         if self._connection_state_handler:
-            asyncio.run_coroutine_threadsafe(
-                self._connection_state_handler(status),
-                self._loop
-            )
+            self._run_coroutine_in_loop(self._connection_state_handler(status))
 
     def set_last_message_received_handler(self, handler):
         self._last_message_received_handler = handler
 
     def _fire_last_message_received_event(self):
         if self._last_message_received_handler:
-            asyncio.run_coroutine_threadsafe(
-                self._last_message_received_handler(datetime.now(UTC).replace(tzinfo=pytz.UTC)),
-                self._loop
+            self._run_coroutine_in_loop(
+                self._last_message_received_handler(datetime.now(UTC).replace(tzinfo=pytz.UTC))
             )
 
     def set_received_message_count_handler(self, handler):
@@ -106,9 +146,8 @@ class EnOceanGateway:
     def _fire_received_message_count_event(self):
         self._received_message_count += 1
         if self._received_message_count_handler:
-            asyncio.run_coroutine_threadsafe(
-                self._received_message_count_handler(self._received_message_count),
-                self._loop
+            self._run_coroutine_in_loop(
+                self._received_message_count_handler(self._received_message_count)
             )
 
     def process_messages(self, data=None):
@@ -169,7 +208,7 @@ class EnOceanGateway:
     def sender_id_validation_by_transmitter(self, sender_id: AddressExpression, device_name: str = "") -> bool:
         result = config_helpers.compare_enocean_ids(self.base_id[0], sender_id[0])
         if not result:
-            LOGGER.warn(f"{device_name} ({sender_id}): Maybe have wrong sender id configured!")
+            LOGGER.warning(f"{device_name} ({sender_id}): Maybe have wrong sender id configured!")
         return result
 
     def sender_id_validation_by_bus_gateway(self, sender_id: AddressExpression, device_name: str = "") -> bool:
@@ -187,13 +226,13 @@ class EnOceanGateway:
             return True
         result = 0xFF == dev_id[0][0]
         if not result:
-            LOGGER.warn(f"{device_name} ({dev_id}): Maybe have wrong device id configured!")
+            LOGGER.warning(f"{device_name} ({dev_id}): Maybe have wrong device id configured!")
         return result
 
     def dev_id_validation_by_bus_gateway(self, dev_id: AddressExpression, device_name: str = "") -> bool:
         result = config_helpers.compare_enocean_ids(b'\x00\x00\x00\x00', dev_id[0], len=2)
         if not result:
-            LOGGER.warn(f"{device_name} ({dev_id}): Maybe have wrong device id configured!")
+            LOGGER.warning(f"{device_name} ({dev_id}): Maybe have wrong device id configured!")
         return result
 
     ### send and receive funtions for RS485 bus (serial bus)
@@ -208,8 +247,16 @@ class EnOceanGateway:
         """Initialized serial bus and register callback function on HA event bus."""
         await self.hass.async_add_executor_job(self._init_bus)
         self._register_device()
+        self._stopping = False
         self._bus.start()
         LOGGER.debug("[Gateway] [Id: %d] Was started.", self.dev_id)
+
+        # Stop the reader thread as soon as HA shuts down - before the event
+        # loop is closed. Best effort: the guards in the thread callbacks are
+        # what actually prevents "Event loop is closed" errors.
+        self._ha_stop_unsub = self.hass.bus.async_listen_once(
+            EVENT_HOMEASSISTANT_STOP, self._async_on_ha_stop
+        )
 
         # receive messages from HA event bus
         event_id = config_helpers.get_bus_event_type(self.base_id, SIGNAL_SEND_MESSAGE)
@@ -273,8 +320,24 @@ class EnOceanGateway:
         event_id = config_helpers.get_bus_event_type(self.base_id, SIGNAL_SEND_MESSAGE)
         dispatcher_send(self.hass, event_id, msg)
 
+    @callback
+    def _async_on_ha_stop(self, _event: Event) -> None:
+        """HA is shutting down: stop handing telegrams to the event loop."""
+        # The once-listener removes itself when it fires; calling the unsub
+        # afterwards would log an error.
+        self._ha_stop_unsub = None
+        LOGGER.debug("[Gateway] [Id: %s] Home Assistant is stopping - gateway is unloaded.", self.dev_id)
+        self.unload()
+
     def unload(self):
         """Disconnect callbacks established at init time."""
+        self._stopping = True
+        if self._ha_stop_unsub is not None:
+            try:
+                self._ha_stop_unsub()
+            except Exception:  # noqa: BLE001 - listener may already be gone
+                pass
+            self._ha_stop_unsub = None
         if self.dispatcher_disconnect_handle:
             self._bus.stop()
             # bus.join() blockiert den Event-Loop - entfernt!
@@ -301,7 +364,7 @@ class EnOceanGateway:
                     self.dev_id, msg, msg.serialize().hex(),
                 )
 
-            asyncio.run_coroutine_threadsafe(self._bus.send(msg), self._loop)
+            self._run_coroutine_in_loop(self._bus.send(msg))
 
         except Exception:
             LOGGER.error(
@@ -315,9 +378,15 @@ class EnOceanGateway:
             if type(message) in [EltakoPoll]:
                 return
 
+            # Late telegram during shutdown/unload: nothing may be handed to
+            # the event loop anymore.
+            if not self._loop_available():
+                LOGGER.debug("[Gateway] [Id: %d] Telegram after stop ignored: %s", self.dev_id, message)
+                return
+
             LOGGER.debug("[Gateway] [Id: %d] Received message: %s", self.dev_id, message)
             # process_messages ruft hass.create_task auf - muss im Event-Loop laufen!
-            self._loop.call_soon_threadsafe(self.process_messages)
+            self._call_soon_in_loop(self.process_messages)
 
             if not isinstance(message, ESP2Message):
                 return
@@ -331,6 +400,17 @@ class EnOceanGateway:
             addr_str = b2s(address)
             event_id = config_helpers.get_bus_event_type(self.base_id, SIGNAL_RECEIVE_MESSAGE) + f".{addr_str}"
             dispatcher_send(self.hass, event_id, message)
+
+        except RuntimeError as e:
+            # The loop closed between the check above and the hand-over
+            # (dispatcher_send uses call_soon_threadsafe internally).
+            if self._loop_available():
+                LOGGER.error(
+                    "[Gateway] [Id: %d] Fehler bei empfangenem Telegramm - verworfen, Thread bleibt aktiv.",
+                    self.dev_id, exc_info=True,
+                )
+            else:
+                LOGGER.debug("[Gateway] [Id: %d] Telegram during shutdown dropped: %s", self.dev_id, e)
 
         except Exception:
             LOGGER.error(

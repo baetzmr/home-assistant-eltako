@@ -5,9 +5,11 @@ from typing import Any
 import asyncio
 import math
 import threading
+from time import monotonic
 
 from eltakobus.util import AddressExpression
 from eltakobus.eep import *
+from eltakobus.message import Regular4BSMessage
 
 from homeassistant import config_entries
 from homeassistant.components.cover import CoverEntity, CoverEntityFeature, ATTR_POSITION, ATTR_TILT_POSITION
@@ -140,8 +142,19 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
     # optimistic end state is applied.
     _OPTIMISTIC_GRACE_S = 0.5
 
-    # Max runtime that fits into the seconds-based command telegram.
+    # Max runtime sent with one command (the actuator's own limit is 255 s).
     _MAX_RUNTIME_S = 255
+
+    # Send the runtime with 100-ms resolution (DB3/DB2 = runtime in 0.1 s,
+    # DB0 bit1 = 1) instead of whole seconds (DB2 only). The actuator then
+    # stops by itself at the exact time: intermediate positions are no longer
+    # rounded to full seconds and tilt runs need no event-loop sleep plus stop
+    # telegram. Supported by FSB14 / FSB61 / FSB71. Set to False to go back to
+    # the seconds-based telegram.
+    _RUNTIME_IN_100MS = True
+
+    # Shortest runtime sent for an intermediate position / tilt (seconds).
+    _MIN_RUNTIME_S = 0.1
 
     def __init__(self, platform:str, gateway: EnOceanGateway, dev_id: AddressExpression, dev_name: str, dev_eep: EEP, sender_id: AddressExpression, sender_eep: EEP, device_class: str, time_closes, time_opens, time_tilts):
         """Initialize the Eltako cover device."""
@@ -182,6 +195,11 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
         # intermediate position – NOT full travel times.
         self._measured_time_closes: float | None = None
         self._measured_time_opens: float | None = None
+
+        # Last movement command sent: (data bytes, monotonic send time, runtime s).
+        # Used to tell an echo of our own command from the actuator's status
+        # telegram - in 100-ms format both have identical data bytes.
+        self._last_sent_command: tuple[bytes, float, float] | None = None
 
         self._attr_supported_features = (CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP)
 
@@ -336,6 +354,11 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
 
         Safe to call from any thread.
         """
+        # A re-send of the same command restarts the echo window.
+        last = self._last_sent_command
+        if last is not None and last[0] == bytes(msg.data[:4]):
+            self._last_sent_command = (last[0], monotonic(), last[2])
+
         if not self._START_CONFIRM_ENABLED:
             with self._lock:
                 self._tilt_active = False
@@ -396,26 +419,50 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
     # Commands
     # ------------------------------------------------------------------
 
-    def _end_runtime(self, full_time, remaining_percent: float) -> int:
+    def _encode_move(self, runtime_s: float, command: int):
+        """Build a movement command (0x01 up / 0x02 down) for `runtime_s` seconds.
+
+        With _RUNTIME_IN_100MS the runtime is encoded in 0.1-s units
+        (DB3 = MSB, DB2 = LSB, DB1 = command, DB0 = 0x0A: data telegram +
+        "time in 100 ms"). eltakobus 0.0.61 can only encode whole seconds, so
+        the telegram is built here directly. Safe to call from any thread.
+        """
+        address, _ = self._sender_id
+        runtime_s = max(0.0, min(float(runtime_s), float(self._MAX_RUNTIME_S)))
+
+        if self._RUNTIME_IN_100MS:
+            t = int(round(runtime_s * 10))
+            data = bytearray([(t >> 8) & 0xFF, t & 0xFF, command, 0x0A])
+            msg = Regular4BSMessage(address, 0x00, data, True)
+        else:
+            runtime_s = float(max(1, math.ceil(runtime_s)))
+            msg = H5_3F_7F(int(runtime_s), command, 1).encode_message(address)
+
+        self._last_sent_command = (bytes(msg.data[:4]), monotonic(), runtime_s)
+        return msg
+
+    def _end_runtime(self, full_time, remaining_percent: float) -> float:
         """Runtime (s) to send for a move to an end position.
 
         Needed time for the remaining distance plus a safety margin; never
         shorter than needed, never longer than full travel time + margin.
         A longer runtime is harmless: the motor's end switch stops the cover,
         the actuator just keeps the relay on until the runtime has elapsed.
+        Rounded up to 0.1 s.
         """
         if full_time is None:
-            return self._MAX_RUNTIME_S
+            return float(self._MAX_RUNTIME_S)
         margin = max(self._END_STOP_MARGIN_S, full_time * self._END_STOP_MARGIN_FRACTION)
         needed = max(0.0, remaining_percent) / 100.0 * full_time
-        return max(1, min(math.ceil(needed + margin), math.ceil(full_time + margin), self._MAX_RUNTIME_S))
+        runtime = min(needed + margin, full_time + margin, self._MAX_RUNTIME_S)
+        return max(1.0, math.ceil(runtime * 10) / 10.0)
 
-    def _open_runtime(self) -> int:
+    def _open_runtime(self) -> float:
         """Runtime to send for an upward move to the top."""
         pos = self._attr_current_cover_position
         return self._end_runtime(self._time_opens, 100 if pos is None else 100 - pos)
 
-    def _close_runtime(self) -> int:
+    def _close_runtime(self) -> float:
         """Runtime to send for a downward move to the bottom."""
         pos = self._attr_current_cover_position
         return self._end_runtime(self._time_closes, 100 if pos is None else pos)
@@ -430,8 +477,7 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
         """Open the cover."""
         if not self._sender_supported():
             return
-        address, _ = self._sender_id
-        msg = H5_3F_7F(self._open_runtime(), 0x01, 1).encode_message(address)
+        msg = self._encode_move(self._open_runtime(), 0x01)
 
         self._movement_active = True
         self._attr_is_opening = True
@@ -444,8 +490,7 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
         """Close cover."""
         if not self._sender_supported():
             return
-        address, _ = self._sender_id
-        msg = H5_3F_7F(self._close_runtime(), 0x02, 1).encode_message(address)
+        msg = self._encode_move(self._close_runtime(), 0x02)
 
         self._movement_active = True
         self._attr_is_closing = True
@@ -481,16 +526,15 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
             return
         elif position > current:
             direction = "up"
-            time = max(1, min(round(((position - current) / 100.0) * self._time_opens), self._MAX_RUNTIME_S))
+            runtime = ((position - current) / 100.0) * self._time_opens
         else:  # position < current
             direction = "down"
-            time = max(1, min(round(((current - position) / 100.0) * self._time_closes), self._MAX_RUNTIME_S))
+            runtime = ((current - position) / 100.0) * self._time_closes
 
         if not self._sender_supported():
             return
-        address, _ = self._sender_id
         command = 0x01 if direction == "up" else 0x02
-        msg = H5_3F_7F(time, command, 1).encode_message(address)
+        msg = self._encode_move(max(self._MIN_RUNTIME_S, runtime), command)
 
         self._movement_active = True
         # Intermediate target: no optimistic end, the time telegram sets the position.
@@ -524,17 +568,32 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
     # Incoming telegrams
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_own_command_echo(msg) -> bool:
-        """True for a shutter COMMAND telegram (H5_3F_7F) instead of a status.
+    def _is_own_command_echo(self, msg) -> bool:
+        """True for an echo of our own COMMAND telegram instead of a status.
 
-        Commands carry the runtime in whole seconds (DB0 bit1 = 0, e.g. 0x08),
-        the actuator's stop/status telegram uses DB0 = 0x0A (bit1 = 1). If the
-        sender ID equals the device ID, our own command may come back via the
-        event bus and must not be mistaken for a stop telegram.
+        If the sender ID equals the device ID, our own command may come back
+        from the bus and must not be mistaken for a stop telegram.
+
+        * Seconds-format commands (stop, legacy) have DB0 bit1 = 0; the
+          actuator's status telegram always has DB0 = 0x0A -> clear case.
+        * 100-ms commands have the same layout as the status telegram
+          (runtime MSB/LSB, direction, 0x0A). An identical telegram is only
+          treated as echo if it arrives too early to be a real status: the
+          actuator can report a completed run of that runtime only after it
+          actually ran that long.
         """
         try:
-            return msg.org == 0x07 and len(msg.data) >= 4 and not (msg.data[3] & 0x02)
+            if msg.org != 0x07 or len(msg.data) < 4:
+                return False
+            if not (msg.data[3] & 0x02):
+                return True
+            last = self._last_sent_command
+            if last is None:
+                return False
+            data, sent_at, runtime = last
+            if bytes(msg.data[:4]) != data:
+                return False
+            return (monotonic() - sent_at) < min(1.0, runtime * 0.5)
         except Exception:
             return False
 
@@ -677,18 +736,22 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
 
         current_tilt = self._attr_current_cover_tilt_position
         if current_tilt is None:
-            current_tilt = 0
+            # Unknown slat position: start from the end position opposite to
+            # the requested direction (this also re-calibrates the position).
+            current_tilt = 0 if tilt_position > 0 else 100
+            self._attr_current_cover_tilt_position = current_tilt
 
         if tilt_position == current_tilt:
             return
         elif tilt_position > current_tilt:
             direction = "up"
             command = 0x01
-            sleeptime = min((tilt_position - current_tilt) / 100.0 * self._time_tilts / 10.0, 255.0)
+            runtime = (tilt_position - current_tilt) / 100.0 * self._time_tilts / 10.0
         else:
             direction = "down"
             command = 0x02
-            sleeptime = min((current_tilt - tilt_position) / 100.0 * self._time_tilts / 10.0, 255.0)
+            runtime = (current_tilt - tilt_position) / 100.0 * self._time_tilts / 10.0
+        runtime = max(self._MIN_RUNTIME_S, min(runtime, float(self._MAX_RUNTIME_S)))
 
         with self._lock:
             self._pending_start = None
@@ -700,25 +763,40 @@ class EltakoCover(EltakoEntity, CoverEntity, RestoreEntity):
             self._attr_is_closing = (direction == "down")
             self.async_write_ha_state()
 
-        msg = H5_3F_7F(0, command, 1).encode_message(address)
-        self.send_message(msg)
-        await asyncio.sleep(sleeptime)
-        msg = H5_3F_7F(0, 0x00, 1).encode_message(address)
-        self.send_message(msg)
+        if self._RUNTIME_IN_100MS:
+            # The runtime is part of the telegram: the actuator stops by itself.
+            # The tilt position is NOT set here - the actuator's stop telegram
+            # reports the actual runtime and value_changed() derives the
+            # position from it (setting it here too would count it twice).
+            self.send_message(self._encode_move(runtime, command))
+            clear_after = runtime + self._START_CONFIRM_TIMEOUT_S + 2.0
+        else:
+            # Legacy: run without time limit, stop after the computed time.
+            self.send_message(H5_3F_7F(0, command, 1).encode_message(address))
+            await asyncio.sleep(runtime)
+            self.send_message(H5_3F_7F(0, 0x00, 1).encode_message(address))
+            self._attr_current_cover_tilt_position = tilt_position
+            self._attr_is_opening = False
+            self._attr_is_closing = False
+            self.async_write_ha_state()
+            clear_after = self._START_CONFIRM_TIMEOUT_S + 2.0
 
-        self._attr_current_cover_tilt_position = tilt_position
-        self._attr_is_opening = False
-        self._attr_is_closing = False
-        self.async_write_ha_state()
-
-        # Normally the actuator's stop telegram clears the tilt flag. If it
-        # never arrives, clear it anyway so later wall-button runs are handled.
+        # Normally the actuator's stop telegram clears the tilt flag and the
+        # movement state. If it never arrives, clear them anyway so the entity
+        # does not stay in "opening"/"closing" and later wall-button runs are
+        # handled.
         with self._lock:
             tilt_seq = self._move_seq
 
         def _clear_tilt() -> None:
             with self._lock:
-                if self._move_seq == tilt_seq:
-                    self._tilt_active = False
+                if self._move_seq != tilt_seq:
+                    return  # stop telegram or a newer command arrived
+                self._tilt_active = False
+            if self._attr_is_opening or self._attr_is_closing:
+                LOGGER.debug("[cover %s] No stop telegram after tilt - clearing movement state", self.dev_id)
+                self._attr_is_opening = False
+                self._attr_is_closing = False
+                self.async_write_ha_state()
 
-        self._call_later_in_loop(self._START_CONFIRM_TIMEOUT_S + 2.0, _clear_tilt)
+        self._call_later_in_loop(clear_after, _clear_tilt)
