@@ -89,6 +89,32 @@ einen Wandtaster gestartet wurden.
 aktuellen Position bis zum Anschlag gesendet, plus ein Sicherheitsaufschlag von mindestens 3 s
 bzw. 10 % der Gesamtlaufzeit. Die Obergrenze bleibt `time_opens + 1`.
 
+**Startbestätigung (ab 1.6.2):** Jeder Fahrbefehl muss vom Aktor innerhalb von 3 s mit seinem
+Start-Telegramm (`0x01` auf / `0x02` ab) bestätigt werden. Erst danach wird der optimistische
+Endzustand scharf geschaltet. Fehlt die Bestätigung, wird ein Befehl in eine Endlage einmal
+wiederholt. Ein Befehl in eine Zwischenposition wird nicht wiederholt, weil er sonst zu weit
+fahren könnte, wenn nur die Bestätigung verloren ging. Bleibt die Bestätigung aus, wird der
+Fahrzustand zurückgesetzt und eine Warnung geloggt. HA zeigt also nie eine Fahrt an, die der
+Aktor nicht quittiert hat.
+
+**Laufzeit in 100-ms-Schritten (ab 1.6.3):** Fahrbefehle übertragen die Laufzeit in
+Zehntelsekunden (DB3/DB2 = Laufzeit in 0,1 s, DB1 = Befehl, DB0 = `0x0A`) statt in ganzen
+Sekunden. `eltakobus` 0.0.61 kann dieses Format nicht erzeugen, deshalb baut `cover.py` das
+Telegramm selbst.
+- **Zwischenpositionen** werden nicht mehr auf ganze Sekunden gerundet. Bei 30 s Fahrzeit lag
+  der Fehler bisher bei bis zu ±1,7 % pro Fahrt, jetzt bei höchstens ±0,17 %.
+- **Neigung (Tilt)** wird als ein Befehl mit Laufzeit gesendet, der Aktor stoppt selbst. Das
+  `asyncio.sleep` mit anschließendem Stopp-Telegramm entfällt und damit die Ungenauigkeit durch
+  Event-Loop- und Bus-Latenzen. Die Tilt-Position kommt aus dem Stopp-Telegramm des Aktors.
+  Bleibt es aus, wird der Fahrzustand nach Laufzeit + 5 s zurückgesetzt. Bei unbekannter
+  Tilt-Position startet die Berechnung an der Endlage gegenüber der Fahrtrichtung.
+- **Echo-Erkennung:** Im 100-ms-Format ist ein Befehl byte-gleich mit dem Stopp-Telegramm des
+  Aktors. Ein identisches Telegramm gilt deshalb nur dann als Echo des eigenen Befehls, wenn es
+  früher eintrifft, als der Aktor die Fahrt überhaupt beendet haben kann (Hälfte der Laufzeit,
+  höchstens 1 s). Relevant ist das nur, wenn Sender-ID und Geräte-ID gleich sind.
+- Der Stopp-Befehl bleibt im Sekunden-Format.
+- Zurück zum alten Verhalten: `EltakoCover._RUNTIME_IN_100MS = False`.
+
 **Weitere Änderungen:**
 - Die Zielpositionen 0 % und 100 % laufen über `open_cover` / `close_cover`, inklusive
   optimistischem Endzustand.
@@ -131,6 +157,18 @@ Verbindungsstatus. Neuere HA-Versionen werten `create_task` aus fremden Threads 
 - `async_unload_entry` entlädt zuerst sauber alle Plattformen (`async_unload_platforms`) und
   stoppt erst danach das Gateway.
 - Der Reconnect-Button führt `gateway.reconnect()` im Executor aus.
+
+**Sauberes Herunterfahren (ab 1.6.3):** Kommt beim Herunterfahren von HA noch ein spätes
+Telegramm vom USB300 an, führte das bisher zu `RuntimeError: Event loop is closed` im Log.
+- Ein Listener auf `EVENT_HOMEASSISTANT_STOP` entlädt das Gateway, bevor der Event-Loop
+  geschlossen wird.
+- Alle Übergaben aus dem Lesethread an den Event-Loop laufen über zwei Helfer
+  (`_run_coroutine_in_loop`, `_call_soon_in_loop`). Sie prüfen vorher `is_closed()` und das
+  Stopp-Flag und fangen ein `RuntimeError` ab, falls der Loop genau dazwischen schließt. Das gilt
+  für Empfang, Senden, Nachrichtenzähler, „letzte Nachricht“ und jetzt auch für
+  `_fire_connection_state_changed_event`, das die Bibliothek direkt aus ihrem Thread aufruft.
+- Solche Telegramme werden nur noch auf DEBUG-Ebene geloggt.
+- Der Event-Loop wird aus `hass.loop` übernommen statt über `asyncio.get_event_loop()`.
 
 **Senden robuster:** Ein Fehler beim Senden verwirft nur das betroffene Telegramm und loggt
 es. `msg.serialize().hex()` wird nur berechnet, wenn Debug-Logging aktiv ist.
@@ -180,6 +218,9 @@ sauber zwischen Aktor und Thermostat).
 
 ## 6. Kleinere Fehlerbehebungen
 
+- **FWS61-Wetterstation (ab 1.6.1):** A5-13-Telegramme mit einem anderen Identifier als `0x01`/`0x02`
+  und Teach-in-Telegramme werden vor dem Dekodieren verworfen. Vorher erzeugte ein Telegramm mit
+  Identifier `0x0` mehrere „Could not decode message“-Meldungen gleichzeitig.
 - **`config_helpers.py`:** Veränderliche Standardargumente (`=[]`) durch `None` ersetzt.
   `general_settings` wird jetzt auf eine Kopie der Standardwerte gemergt, statt sie zu ersetzen
   oder zu verändern. Fehlende Schlüssel in der Konfiguration führen so nicht mehr zu einem `KeyError`.
@@ -235,12 +276,11 @@ Einrichtung, Voraussetzungen und Ablauf nach einem Core-Update: **[scripts/READM
 
 ## 9. Bekannte offene Punkte
 
-- **Shutdown-Race:** Trifft beim Herunterfahren von HA noch ein spätes Telegramm vom USB300
-  ein, kann im Log `RuntimeError: Event loop is closed` erscheinen. Das ist funktional
-  harmlos. Die Abhilfe (`loop.is_closed()`-Guard im Empfangs-Callback und in
-  `_fire_connection_state_changed_event`) ist noch **nicht** enthalten.
-- **FWS61-Wetterstation:** Gelegentlich erscheint „Could not decode message“ in mehreren
-  Meldungen kurz hintereinander. Das Telegramm wird übersprungen, sonst hat es keine Auswirkungen.
+- **FSB14-Wendeautomatik:** Ist am FSB14 die Wendeautomatik aktiv, dreht der Aktor nach dem
+  Schließen kurz zurück und meldet diese Laufzeit. Die Position steht danach auf 1–3 % statt 0 %
+  (upstream Issue #221).
+- **`hvac_action` des Klima-Controllers** wird nie gesetzt. Das Idle-Bit im ausgehenden
+  A5-10-06-Telegramm ist deshalb immer `False` (upstream Issue #220).
 - **FSB14-Endlage:** Der Aktor sendet das Endlagen-Telegramm etwa 4 s nach Erreichen des
   Anschlags. Das ist Hardware-Verhalten. Der optimistische Endzustand überbrückt diese Zeit.
 - Die Bibliotheks-Patches sollten langfristig in Forks der Bibliotheken wandern, siehe
@@ -254,10 +294,11 @@ Einrichtung, Voraussetzungen und Ablauf nach einem Core-Update: **[scripts/READM
 |---|---|
 | `eep_smoke.py` | **neu**: registriert EEP F6-05-02 |
 | `binary_sensor.py` | ASD20-Rauchmelder, Piotek-Tracker, robustes Debug-Logging, `via_device` entfernt |
-| `cover.py` | telegrammbasierte Position, optimistischer Endzustand, dynamische Laufzeit, async Tilt, Mess-Attribute |
-| `gateway.py` | Empfangs-Thread-Schutz, adressbezogenes Dispatching, thread-sichere Loop-Aufrufe, nicht blockierender Start und Unload, `device_id` |
+| `cover.py` | telegrammbasierte Position, optimistischer Endzustand, Startbestätigung, dynamische Laufzeit, Laufzeit in 100 ms, Tilt ohne Sleep, Mess-Attribute |
+| `gateway.py` | Empfangs-Thread-Schutz, adressbezogenes Dispatching, thread-sichere und shutdown-sichere Loop-Aufrufe, `EVENT_HOMEASSISTANT_STOP`, nicht blockierender Start und Unload, `device_id` |
+| `brand/icon.png`, `brand/icon@2x.png` | **neu**: lokales Integrations-Icon (HA ≥ 2026.3), übernommen aus upstream v2.2.4 (MIT) |
 | `device.py` | adressbezogene Listener, `should_poll=False`, `via_device_id` |
-| `sensor.py` | Validierung ohne Gateway-Entities, StateClass Nachrichtenzähler, `via_device` entfernt |
+| `sensor.py` | Validierung ohne Gateway-Entities, StateClass Nachrichtenzähler, `via_device` entfernt, FWS61-Filter für A5-13 |
 | `climate.py` | Update-Task im HA-Lebenszyklus, Aktor/Thermostat-Unterscheidung |
 | `light.py` | Helligkeit beim Wiederherstellen, unerwartetes `org` ignorieren, `warning` |
 | `button.py` | Reconnect im Executor, kein Bus-Listener, keine Validierung |
