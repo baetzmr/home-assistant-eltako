@@ -1,14 +1,23 @@
 {
   "domain": "eltako",
   "name": "Eltako",
-  "codeowners": ["@baetzmr"],
+  "codeowners": [
+    "@baetzmr"
+  ],
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/baetzmr/home-assistant-eltako",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/baetzmr/home-assistant-eltako/issues",
-  "loggers": ["eltako"],
-  "requirements": ["eltako14bus==0.0.61", "enocean>=0.60.1", "StrEnum", "esp2-gateway-adapter==0.2.15"],
-  "version": "1.6.3"
+  "loggers": [
+    "eltako"
+  ],
+  "requirements": [
+    "esp2-gateway-adapter==0.2.15",
+    "enocean>=0.60.1",
+    "StrEnum",
+    "eltako14bus==0.0.61"
+  ],
+  "version": "1.6.4"
 }

@@ -2,8 +2,13 @@
 # =============================================================================
 # Eltako Integration (Fork) – Bibliotheks-Patches
 # =============================================================================
-# Patcht drei Python-Bibliotheken, die Home Assistant für die Eltako-
-# Integration installiert (eltakobus, esp2_gateway_adapter, enocean).
+# Patcht die Python-Bibliotheken, die Home Assistant für die Eltako-
+# Integration installiert (eltakobus, bis v1.6.x zusätzlich
+# esp2_gateway_adapter und enocean).
+# Läuft unverändert mit v1.6.x (eltako14bus 0.0.61) UND v2.x (eltako14bus 2.x):
+# Bibliotheken, die die installierte Version nicht braucht, werden
+# übersprungen statt als Fehler gemeldet. So funktioniert das Skript auch
+# direkt nach einem Wechsel v1 <-> v2.
 # Diese Bibliotheken liegen NICHT im Integrationsordner und werden bei jedem
 # HA-Core-Update neu installiert – die Patches gehen dabei verloren.
 # Das Skript ist idempotent: bereits gepatchte Stellen werden erkannt und
@@ -49,6 +54,19 @@ require_file() {
     return 0
 }
 
+# Wie require_file, aber für Bibliotheken, die nur v1.6.x braucht:
+# fehlt die Datei, ist das kein Fehler (v2.x installiert sie nicht).
+optional_file() {
+    if [ ! -f "$1" ]; then
+        echo "- $2: nicht installiert – übersprungen (unter v2.x normal)"
+        return 1
+    fi
+    return 0
+}
+
+ELTAKOBUS_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("eltako14bus"))' 2>/dev/null)
+echo "eltako14bus: ${ELTAKOBUS_VERSION:-nicht installiert}"
+
 # Fix 1: eltakobus – Busy-Loop (sync + async)
 # Die Lese-Schleife schläft nur 10 µs zwischen zwei Abfragen der seriellen
 # Schnittstelle und erzeugt so dauerhaft hohe CPU-Last. 10 ms reichen für
@@ -66,7 +84,8 @@ fi
 # Fix 2: esp2_gateway_adapter – hasattr-Guard (USB300 / ESP3)
 # Nicht jedes ESP3-Paket hat ein .response-Attribut. Ohne Guard wirft der
 # Empfangs-Thread einen AttributeError und das USB300-Gateway empfängt nichts mehr.
-if require_file "$ESP3_PY"; then
+# Nur v1.6.x – ab v2.0 nutzt die Integration den ESP3-Transport von eltakobus.
+if optional_file "$ESP3_PY" esp2_gateway_adapter; then
     patched=0
     for n in 4 32; do
         old="elif packet.response == RETURN_CODE.OK and len(packet.response_data) == $n:"
@@ -85,7 +104,8 @@ fi
 
 # Fix 3: enocean – XMLParsedAsHTMLWarning unterdrücken
 # Rein kosmetisch: verhindert eine Warnung von BeautifulSoup im HA-Log.
-if require_file "$EEP_PY"; then
+# Nur v1.6.x (enocean kommt mit esp2_gateway_adapter).
+if optional_file "$EEP_PY" enocean; then
     if grep -q "html.parser" "$EEP_PY" && ! grep -q "XMLParsedAsHTMLWarning" "$EEP_PY"; then
         sed -i 's/^from bs4 import BeautifulSoup$/from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning\nimport warnings\nwarnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)/' "$EEP_PY"
         if grep -q "XMLParsedAsHTMLWarning" "$EEP_PY"; then

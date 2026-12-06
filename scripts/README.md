@@ -24,6 +24,10 @@ kann sie deshalb nicht mit ausliefern. Außerdem installiert HA die Bibliotheken
 | 4 | `eltakobus/serial.py` | `write_timeout=0.1` → `0.5` | Bei vielen Telegrammen kurz hintereinander (z. B. Lichtgruppen) laufen **Schreibvorgänge sonst in Timeouts**. |
 | 5 | *optional, Standard aus* | Integrationsdateien aus `/config/eltako_patches/` wiederherstellen | Nur für Installationen **ohne Marketplace**. Siehe Warnung unten. |
 
+Ab v1.6.4 läuft dasselbe Skript auch unter v2.x. Dort sind `esp2_gateway_adapter` und
+`enocean` nicht mehr nötig. Fix 2 und 3 werden übersprungen, wenn die Bibliothek fehlt.
+Das ist kein Fehler.
+
 Das Skript ist **idempotent**: Schon gepatchte Stellen erkennt es und überspringt sie.
 Ist eine Zieldatei nicht vorhanden (z. B. weil eine Bibliothek in einer neuen Version
 umgebaut wurde), meldet es einen Fehler, statt still „bereits gepatcht“ auszugeben.
