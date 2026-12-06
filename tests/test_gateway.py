@@ -5,11 +5,24 @@ from custom_components.eltako.gateway import *
 from custom_components.eltako import config_helpers
 import yaml
 
-# mock update of Home Assistant
-EnOceanGateway._register_device = mock.Mock(return_value=None)
-EnOceanGateway._init_bus = mock.Mock(return_value=None)
-RS485SerialInterface.__init__ = mock.Mock(return_value=None)
-asyncio.get_event_loop = mock.Mock(return_value=None)
+# mock update of Home Assistant - only for this module (was module-global and
+# leaked into all tests running afterwards)
+_PATCHERS = [
+    mock.patch.object(EnOceanGateway, '_register_device', mock.Mock(return_value=None)),
+    mock.patch.object(EnOceanGateway, '_init_bus', mock.Mock(return_value=None)),
+    mock.patch.object(RS485SerialInterface, '__init__', mock.Mock(return_value=None)),
+    mock.patch('asyncio.get_event_loop', mock.Mock(return_value=None)),
+]
+
+
+def setUpModule():
+    for p in _PATCHERS:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_PATCHERS):
+        p.stop()
 
 class TestGateway(TestCase):
 

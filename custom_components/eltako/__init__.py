@@ -1,4 +1,10 @@
 import os
+
+# Must run before anything imports eltakobus: eltakobus 2.x imports
+# serial_asyncio (pyserial-asyncio, deprecated in HA, "stops working in
+# 2027.2") although this integration never uses it. See serial_compat.py.
+from .serial_compat import ensure_serial_asyncio_importable
+ensure_serial_asyncio_importable()
 # optionally do not load integration init
 # when using e.g. const as lib in a different project whole home assistant is loaded because it expects the setup functions in the __init__.py file. 
 # To avoid loading home assistant which also crashes the event loop this opt out is placed.

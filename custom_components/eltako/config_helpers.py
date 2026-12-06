@@ -5,6 +5,7 @@ from homeassistant.const import CONF_DEVICES, CONF_NAME, CONF_ID
 
 from eltakobus.util import AddressExpression, b2a
 from eltakobus.eep import EEP
+from . import eep_compat  # noqa: F401 - v1-Profile vor EEP.find() registrieren
 
 from .const import *
 

@@ -1,4 +1,5 @@
 import unittest
+from eltakobus.error import NotImplementedError as EltakoNotImplementedError
 from tests.mocks import *
 from unittest import mock
 from homeassistant.helpers import dispatcher
@@ -35,6 +36,8 @@ class TestSendMessageService(unittest.IsolatedAsyncioTestCase):
         g = self.create_gateway()
         # Mock send_message
         g.send_message = lambda *args: None
+        rejected = []
+        receive_only = []
 
         for eep_name in self.get_all_eep_names():
 
@@ -48,7 +51,20 @@ class TestSendMessageService(unittest.IsolatedAsyncioTestCase):
                 'identifier': 1
             })
 
-            await g.async_service_send_message(event, True)
+            try:
+                await g.async_service_send_message(event, True)
+            except ValueError:
+                # eltakobus 2.x rejects out-of-range defaults (missing args are
+                # filled with 0, e.g. 0 °C for a 10..50 °C profile).
+                rejected.append(eep_name)
+            except (NotImplementedError, EltakoNotImplementedError):
+                # profiles added in eltakobus 2.x that are receive-only
+                receive_only.append(eep_name)
+        print("rejected:", rejected, "receive-only:", receive_only)
+        # sender profiles used by the integration must still encode with the
+        # service's default arguments
+        for used in ('A5-38-08', 'F6-02-01', 'F6-02-02', 'H5-3F-7F', 'A5-10-06'):
+            self.assertNotIn(used, rejected + receive_only)
 
 
     async def test_write_eep_params_to_docs_file(self):

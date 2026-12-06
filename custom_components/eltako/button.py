@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from eltakobus.util import AddressExpression
 from eltakobus.eep import *
+from .eep_compat import A5_10_06, F6_05_02  # v1-kompatible Profile (überschreiben eltakobus 2.x)
 from eltakobus.message import Regular4BSMessage
 
 from homeassistant.components.button import (

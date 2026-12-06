@@ -5,6 +5,7 @@ from typing import Any
 
 from eltakobus.util import AddressExpression
 from eltakobus.eep import *
+from .eep_compat import A5_10_06, F6_05_02  # v1-kompatible Profile (überschreiben eltakobus 2.x)
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,

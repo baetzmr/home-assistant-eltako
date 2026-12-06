@@ -36,7 +36,9 @@ class TestSensor_A5_04_02(unittest.TestCase):
         s_temp = self.create_temperature_sensor()
 
         s_temp.value_changed(self.msg1)
-        self.assertEqual(s_temp.native_value, 22.8125)
+        # eltakobus 2.x decodes the 10-bit temperature per EEP spec
+        # ((DB2 & 0x03) << 8 | DB1) / 1023 * 80 - 20; 0.0.61 used *265 / 1024.
+        self.assertAlmostEqual(s_temp.native_value, 21.44672531769306)
 
     def test_humidity_sensor_A5_04_02(self):
         s_hum = self.create_humidity_sensor()

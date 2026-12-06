@@ -8,7 +8,11 @@ from datetime import datetime, UTC
 import serial
 import asyncio
 
+import logging
+import queue
+
 from eltakobus.serial import RS485SerialInterfaceV2
+from eltakobus.esp3_serial import ESP3SerialInterface, ESP3TCPInterface
 from eltakobus.message import ESP2Message, EltakoPoll
 
 from eltakobus.util import AddressExpression, b2s
@@ -24,16 +28,136 @@ from homeassistant.config_entries import ConfigEntry
 from .const import *
 from . import config_helpers
 
+
+# ----------------------------------------------------------------------
+# ESP3 transport (eltakobus 2.x): queue limits
+# ----------------------------------------------------------------------
+# With a receive callback set, eltakobus 2.0.6 still puts every received
+# ESP3 packet into `received_packets` and every RESPONSE (e.g. RET_OK after
+# each sent telegram) into `_response_queue`. Both queues are unbounded and
+# only read by code paths this integration does not use (raw packet access,
+# common commands like base-id requests). Without a limit they grow for the
+# whole HA uptime (~260 bytes per telegram).
+
+class _DiscardQueue:
+    """Queue stand-in that drops everything (raw packets are not used)."""
+
+    maxsize = 0
+
+    def put_nowait(self, item) -> None:
+        return None
+
+    def put(self, item, block=True, timeout=None) -> None:
+        return None
+
+    def get_nowait(self):
+        raise queue.Empty
+
+    def get(self, block=True, timeout=None):
+        raise queue.Empty
+
+    def qsize(self) -> int:
+        return 0
+
+    def empty(self) -> bool:
+        return True
+
+
+class _DropOldestQueue(queue.Queue):
+    """Bounded queue that silently drops the oldest entry when full.
+
+    Used for ESP3 responses: send_common_command() drains the queue before
+    sending and then waits for the next response, so only the newest entries
+    matter. A plain bounded queue would log an error on every sent telegram.
+    """
+
+    def put_nowait(self, item) -> None:
+        while True:
+            try:
+                super().put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    self.get_nowait()
+                except queue.Empty:
+                    pass
+
+
+ESP3_RESPONSE_QUEUE_SIZE = 8
+
+
+class _Esp3BenignLogFilter(logging.Filter):
+    """Drop two benign warnings eltakobus 2.0.6 logs for normal traffic.
+
+    * The USB300 acknowledges every sent telegram with RET_OK without payload
+      -> "Ignoring unsupported ESP3 response payload length: 0"
+    * ESP3 EVENT packets go through the response converter
+      -> "Ignoring ESP3 response conversion error: 'ESP3Event' object ..."
+    Responses with an error return code are still logged.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.msg
+        if msg == "Ignoring unsupported ESP3 response payload length: %d":
+            return not (record.args and record.args[0] == 0)
+        if msg == "Ignoring ESP3 response conversion error: %s":
+            return "ESP3Event" not in str(record.args[0] if record.args else "")
+        return True
+
+
+_ESP3_LOG_FILTER = _Esp3BenignLogFilter()
+
+
+# Logger filters do not apply to records of child loggers, so the filter is
+# attached to every logger the ESP3 code of eltakobus 2.0.6 uses. The transport
+# hands its logger ("eltakobus.esp3_transport") to the message adapter.
+_ESP3_LOGGER_NAMES = ("eltakobus.esp3_transport", "eltakobus.esp3")
+
+
+def _install_esp3_log_filter(bus=None) -> None:
+    loggers = [logging.getLogger(n) for n in _ESP3_LOGGER_NAMES]
+    for obj in (bus, getattr(bus, "_adapter", None)):
+        log = getattr(obj, "log", None)
+        if isinstance(log, logging.Logger):
+            loggers.append(log)
+    for log in loggers:
+        if _ESP3_LOG_FILTER not in log.filters:
+            log.addFilter(_ESP3_LOG_FILTER)
+
+
+def _limit_esp3_queues(bus) -> None:
+    """Replace the unbounded ESP3 transport queues (see above)."""
+    _install_esp3_log_filter(bus)
+    if hasattr(bus, "received_packets"):
+        bus.received_packets = _DiscardQueue()
+    if hasattr(bus, "_response_queue"):
+        bus._response_queue = _DropOldestQueue(maxsize=ESP3_RESPONSE_QUEUE_SIZE)
+
+
+def _all_device_entries(device_registry: DeviceRegistry) -> list:
+    """All device entries without the mapping API deprecated in HA 2026.x.
+
+    Newer HA versions yield the device entries when iterating
+    ``device_registry.devices`` and report ``.values()`` / lookups as
+    deprecated (breaks in 2027.9). Older versions behave like a dict and yield
+    the device ids when iterated.
+    """
+    items = list(device_registry.devices)
+    if items and isinstance(items[0], str):
+        return list(device_registry.devices.values())
+    return items
+
+
 async def async_get_base_ids_of_registered_gateway(device_registry: DeviceRegistry) -> list[str]:
     base_id_list = []
-    for d in device_registry.devices.values():
+    for d in _all_device_entries(device_registry):
         if d.model and d.model.startswith(GATEWAY_DEFAULT_NAME):
             base_id_list.append( list(d.connections)[0][1] )
     return base_id_list
 
 async def async_get_serial_path_of_registered_gateway(device_registry: DeviceRegistry) -> list[str]:
     serial_path_list = []
-    for d in device_registry.devices.values():
+    for d in _all_device_entries(device_registry):
         if d.model and d.model.startswith(GATEWAY_DEFAULT_NAME):
             serial_path_list.append( list(d.identifiers)[0][1] )
     return serial_path_list
@@ -112,10 +236,24 @@ class EnOceanGateway:
             coro.close()
             return
         try:
-            asyncio.run_coroutine_threadsafe(coro, self._loop)
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         except RuntimeError as e:
             coro.close()
             LOGGER.debug("[Gateway] [Id: %s] Event loop not available anymore: %s", self.dev_id, e)
+            return
+        # Exceptions of the scheduled coroutine (e.g. a telegram the ESP3
+        # transport cannot convert) would otherwise vanish silently.
+        future.add_done_callback(self._log_future_exception)
+
+    def _log_future_exception(self, future) -> None:
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            LOGGER.error(
+                "[Gateway] [Id: %s] Fehler in Hintergrundaufgabe: %s: %s",
+                self.dev_id, type(exc).__name__, exc,
+            )
 
     def _call_soon_in_loop(self, func, *args) -> None:
         """Run `func(*args)` in the HA event loop from any thread (shutdown-safe)."""
@@ -167,18 +305,20 @@ class EnOceanGateway:
                                             auto_reconnect=self._auto_reconnect)
 
         elif GatewayDeviceType.is_lan_gateway(self.dev_type):
-            from esp2_gateway_adapter.esp3_tcp_com import TCP2SerialCommunicator  # noqa: PLC0415
-            self._bus = TCP2SerialCommunicator(host=self.serial_path,
-                                            port=self.port,
-                                            callback=self._callback_receive_message_from_serial_bus,
-                                            esp2_translation_enabled=True,
-                                            auto_reconnect=self._auto_reconnect)
+            # ESP3 transport of eltakobus 2.x (replaces esp2_gateway_adapter)
+            self._bus = ESP3TCPInterface(self.serial_path,
+                                         self.port,
+                                         callback=self._callback_receive_message_from_serial_bus,
+                                         esp2_translation_enabled=True,
+                                         auto_reconnect=self._auto_reconnect)
+            _limit_esp3_queues(self._bus)
         else:
-            from esp2_gateway_adapter.esp3_serial_com import ESP3SerialCommunicator  # noqa: PLC0415
-            self._bus = ESP3SerialCommunicator(filename=self.serial_path,
+            # USB300 & co: ESP3 transport of eltakobus 2.x
+            self._bus = ESP3SerialInterface(self.serial_path,
                                             callback=self._callback_receive_message_from_serial_bus,
                                             esp2_translation_enabled=True,
                                             auto_reconnect=self._auto_reconnect)
+            _limit_esp3_queues(self._bus)
 
         self._bus.set_status_changed_handler(self._fire_connection_state_changed_event)
 
@@ -302,11 +442,17 @@ class EnOceanGateway:
         eep_args = knargs
         eep_args.update(uknargs)
 
-        eep:EEP = sender_eep(**eep_args)
-
         try:
+            # eltakobus 2.x validates value ranges already in the constructor
+            # (e.g. 10..50 °C) and raises ValueError instead of sending garbage.
+            eep:EEP = sender_eep(**eep_args)
             # create message
             msg = eep.encode_message(sender_id[0])
+            if not isinstance(msg, ESP2Message):
+                # e.g. D2-01 (VLD) profiles of eltakobus 2.x: cannot be sent
+                # through this integration's ESP2 send path.
+                raise ValueError(f"EEP {sender_eep_str} wird von send_message nicht unterstützt "
+                                 f"({type(msg).__name__} statt ESP2-Telegramm)")
             LOGGER.debug(f"[Service Send Message: {event.service}] Generated message: {msg} Serialized: {msg.serialize().hex()}")
             # send message
             self.send_message(msg)

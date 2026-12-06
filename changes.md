@@ -1,5 +1,28 @@
 # Changes and Feature List
 
+## Version 2.0.0-beta.1
+Library switch to `eltako14bus` 2.0.6. Entities, unique IDs and the config
+entry are unchanged: going back to v1.6.4 needs no migration (see ROLLBACK.md).
+* `eltako14bus==2.0.6` replaces 0.0.61; `esp2-gateway-adapter` and `enocean`
+  are no longer required. USB300 / LAN use the ESP3 transport of eltakobus.
+* `pyserial-asyncio` is no longer required (HA: "stops working in 2027.2").
+  eltakobus imports it but the integration never uses it; a placeholder is
+  registered if it is missing (`serial_compat.py`).
+* ESP3: unbounded queues of eltakobus 2.0.6 limited (raw packets ~260 bytes per
+  telegram, RET_OK responses per sent telegram); benign ESP3 warnings for
+  RET_OK and EVENT packets filtered; errors of background send tasks logged.
+* A5-10-06 (heating actuators) and F6-05-02 (smoke detectors) keep the v1
+  profiles byte-identically (`eep_compat.py`); eltakobus 2.x changed A5-10-06
+  on the wire.
+* Corrected values from eltakobus 2.x: A5-04-03 temperature (10-bit per EEP
+  spec, v1 was ~1.4 °C too high), A5-10-03 set point (+8 °C range offset).
+* Restored sensor values are converted back to the native unit (wind speed was
+  shown x 3.6 after every restart until the next telegram).
+* `send_message` service: unsupported profiles (VLD) and out-of-range values are
+  logged as errors instead of crashing / sending garbage.
+* No more `device_registry.devices` mapping access (deprecated, breaks in HA
+  2027.9).
+
 ## Version 1.6.4
 * Order of requirements: `eltako14bus==0.0.61` is installed last. Home Assistant
   installs every requirement separately with `--upgrade`; installing

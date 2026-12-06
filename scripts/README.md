@@ -5,9 +5,9 @@ Die Eltako-Integration nutzt drei Python-Bibliotheken, die Home Assistant anhand
 
 | Bibliothek | Version | Wofür |
 |---|---|---|
-| `eltako14bus` (Modul `eltakobus`) | 0.0.61 | RS485-Kommunikation mit dem FGW14-USB / Eltako-Bus |
-| `esp2-gateway-adapter` | 0.2.15 | ESP3-Gateways wie USB300 (übersetzt ESP3 ↔ ESP2) |
-| `enocean` | ≥ 0.60.1 | EEP-Definitionen |
+| `eltako14bus` (Modul `eltakobus`) | 0.0.61 (v1.6.x) / 2.0.6 (v2.x) | RS485-Kommunikation mit dem FGW14-USB / Eltako-Bus, ab v2.x auch ESP3 (USB300) |
+| `esp2-gateway-adapter` | 0.2.15 (nur v1.6.x) | ESP3-Gateways wie USB300 (übersetzt ESP3 ↔ ESP2) |
+| `enocean` | ≥ 0.60.1 (nur v1.6.x) | EEP-Definitionen |
 
 Einige Fehler sitzen in diesen Bibliotheken und nicht in der Integration selbst. Der Marketplace
 kann sie deshalb nicht mit ausliefern. Außerdem installiert HA die Bibliotheken bei

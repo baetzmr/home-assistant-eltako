@@ -14,10 +14,9 @@
     "eltako"
   ],
   "requirements": [
-    "esp2-gateway-adapter==0.2.15",
-    "enocean>=0.60.1",
-    "StrEnum",
-    "eltako14bus==0.0.61"
+    "eltako14bus==2.0.6",
+    "pyserial>=3.4",
+    "StrEnum"
   ],
-  "version": "1.6.4"
+  "version": "2.0.0-beta.1"
 }

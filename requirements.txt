@@ -1,8 +1,6 @@
 aiocoap
-pyserial-asyncio
-eltako14bus==0.0.61
-enocean>=0.60.1
+pyserial>=3.4
+eltako14bus==2.0.6
 homeassistant
 termcolor
 StrEnum
-esp2-gateway-adapter==0.2.15

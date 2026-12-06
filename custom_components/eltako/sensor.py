@@ -6,6 +6,7 @@ from datetime import datetime
 
 from eltakobus.util import AddressExpression, b2s
 from eltakobus.eep import *
+from .eep_compat import A5_10_06, F6_05_02  # v1-kompatible Profile (überschreiben eltakobus 2.x)
 from eltakobus.message import ESP2Message
 
 from . import config_helpers
@@ -17,6 +18,7 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
+    UNIT_CONVERTERS,
 )
 from homeassistant.const import (
     PERCENTAGE,
@@ -451,6 +453,21 @@ class EltakoSensor(EltakoEntity, RestoreEntity, SensorEntity):
         """Return the default name for the sensor."""
         return self.entity_description.name
 
+    def _restored_to_native_unit(self, value, restored_unit):
+        """Convert a restored value from its display unit back to the native unit."""
+        if value is None or restored_unit is None:
+            return value
+        native_unit = getattr(self, 'native_unit_of_measurement', None)
+        if native_unit is None or restored_unit == native_unit:
+            return value
+        converter = UNIT_CONVERTERS.get(getattr(self, 'device_class', None))
+        if converter is not None and restored_unit in converter.VALID_UNITS and native_unit in converter.VALID_UNITS:
+            return converter.convert(value, restored_unit, native_unit)
+        # unknown conversion: better no value than a wrong one
+        LOGGER.debug("[%s %s] Restored unit %s != native unit %s - value dropped",
+                      self._attr_ha_platform, self.dev_id, restored_unit, native_unit)
+        return None
+
     def load_value_initially(self, latest_state:State):
         LOGGER.debug(f"[{self._attr_ha_platform} {self.dev_id}] eneity unique_id: {self.unique_id}")
         LOGGER.debug(f"[{self._attr_ha_platform} {self.dev_id}] latest state - state: {latest_state.state}")
@@ -466,6 +483,12 @@ class EltakoSensor(EltakoEntity, RestoreEntity, SensorEntity):
                         self._attr_native_value = int(latest_state.state)
                     else:
                         self._attr_native_value = None
+                    # The restored state is in the DISPLAY unit (e.g. km/h after
+                    # HA's unit conversion), native_value must be in the native
+                    # unit (e.g. m/s). Without this, the wind speed was converted
+                    # twice after every restart (x 3.6) until the next telegram.
+                    self._attr_native_value = self._restored_to_native_unit(
+                        self._attr_native_value, latest_state.attributes.get('unit_of_measurement'))
 
                 elif latest_state.attributes.get('state_class', None) == 'total_increasing':
                     self._attr_native_value = int(latest_state.state)
