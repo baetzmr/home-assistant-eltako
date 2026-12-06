@@ -239,6 +239,18 @@ sauber zwischen Aktor und Thermostat).
 
 ## 7. Bibliotheks-Patches (patch_libraries.sh)
 
+**Reihenfolge der Abhängigkeiten (ab 1.6.4):** Home Assistant installiert jede
+Abhängigkeit aus `manifest.json` einzeln mit `uv pip install --upgrade`. Kommt
+`esp2-gateway-adapter` nach `eltako14bus==0.0.61`, hebt `--upgrade` dessen
+Abhängigkeit `eltako14bus>=0.0.46` sofort wieder auf die neueste Version (2.x) an.
+Der erste Start nach einem Core-Update lief dadurch mit der falschen Bibliothek, erst
+der nächste Neustart korrigierte das. Seit 1.6.4 steht `eltako14bus==0.0.61` deshalb
+an letzter Stelle. Getestet mit HA 2026.12: Nach einem Start ist 0.0.61 aktiv.
+
+**Skript für v1 und v2 (ab 1.6.4):** Fix 2 (`esp2_gateway_adapter`) und Fix 3
+(`enocean`) sind optional. Fehlt die Bibliothek (unter v2.x normal), überspringt das
+Skript den Fix, statt einen Fehler zu melden.
+
 Einige Fehler liegen nicht in der Integration, sondern in den von HA installierten
 Bibliotheken `eltakobus`, `esp2_gateway_adapter` und `enocean`. Der Marketplace kann sie nicht
 ausliefern, und HA setzt sie bei jedem Core-Update zurück. Das Skript

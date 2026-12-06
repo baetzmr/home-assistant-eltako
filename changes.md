@@ -1,5 +1,14 @@
 # Changes and Feature List
 
+## Version 1.6.4
+* Order of requirements: `eltako14bus==0.0.61` is installed last. Home Assistant
+  installs every requirement separately with `--upgrade`; installing
+  `esp2-gateway-adapter` afterwards lifted `eltako14bus` to the newest 2.x
+  version, so the first start after a Core update (or after going back from
+  v2.x) ran with the wrong library until the next restart.
+* `scripts/patch_libraries.sh` works with v1.6.x and v2.x: libraries that the
+  installed version does not use are skipped instead of reported as errors.
+
 ## Version 1.5.10 Bugfix Covers
 * Initialization problem through unknown initial position 
 
