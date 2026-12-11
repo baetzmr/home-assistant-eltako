@@ -1,5 +1,15 @@
 # Changes and Feature List
 
+## Version 2.0.0-beta.2
+* Library fixes built into the integration (`library_patches.py`), applied at
+  import time without modifying site-packages, so they are active right after
+  every Core update without an extra restart:
+  * eltakobus: RS485 reader loop sleeps 10 ms instead of 10 µs (CPU load),
+    `write_timeout` 0.1 s -> 0.5 s.
+  * The esp2_gateway_adapter / enocean fixes of v1.6.5 are inactive here
+    (libraries not used by v2.x).
+* `scripts/patch_libraries.sh` is only needed for Fix 5 and older versions.
+
 ## Version 2.0.0-beta.1
 Library switch to `eltako14bus` 2.0.6. Entities, unique IDs and the config
 entry are unchanged: going back to v1.6.4 needs no migration (see ROLLBACK.md).

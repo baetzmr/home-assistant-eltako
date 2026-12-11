@@ -19,6 +19,10 @@
 # oder HAOS-Host – dort findet python3 die falschen site-packages.
 #
 # Doku: scripts/README.md
+#
+# AB 2.0.0-beta.2: Fix 1-4 wendet die Integration selbst beim Laden an
+# (custom_components/eltako/library_patches.py). Das Skript ist dann nur noch
+# für Fix 5 bzw. für ältere Versionen (2.0.0-beta.1 und davor) nötig, stört aber nicht.
 # =============================================================================
 
 LOG_FILE="${LOG_FILE:-/config/patch_run.log}"

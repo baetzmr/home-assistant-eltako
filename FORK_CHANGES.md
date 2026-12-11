@@ -292,6 +292,16 @@ sauber zwischen Aktor und Thermostat).
 
 ## 7. Bibliotheks-Patches (patch_libraries.sh)
 
+**Ab 2.0.0-beta.2 in der Integration eingebaut:** Fix 1–4 wendet die Integration beim Laden
+selbst an ([`library_patches.py`](custom_components/eltako/library_patches.py)), ohne Dateien
+in site-packages zu ändern. Damit gelten sie sofort nach jedem Core-Update, und es gibt kein
+Zeitfenster mehr, in dem die ungepatchte Bibliothek schon geladen ist (Symptom: USB300-Thread
+stirbt mit `AttributeError: 'RadioPacket' object has no attribute 'response'`, obwohl die Datei
+auf der Platte bereits gepatcht ist). Für USB300/LAN fängt die Integration außerdem jede
+Exception eines einzelnen ESP3-Pakets ab, damit der Empfangs-Thread weiterläuft. Das Skript
+wird nur noch für 2.0.0-beta.1 und älter gebraucht. Läuft es weiter, schadet das nicht. Fix 5 bleibt
+Sache des Skripts.
+
 **Reihenfolge der Abhängigkeiten (ab 1.6.4):** Home Assistant installiert jede
 Abhängigkeit aus `manifest.json` einzeln mit `uv pip install --upgrade`. Kommt
 `esp2-gateway-adapter` nach `eltako14bus==0.0.61`, hebt `--upgrade` dessen
@@ -319,8 +329,8 @@ ausliefern, und HA setzt sie bei jedem Core-Update zurück. Das Skript
 
 Einrichtung, Voraussetzungen und Ablauf nach einem Core-Update: **[scripts/README.md](scripts/README.md)**
 
-> **Empfehlung:** Ohne Fix 1 und Fix 2 laufen USB300-Gateways instabil, und die CPU-Last ist
-> deutlich erhöht. Das Skript sollte deshalb bei jeder Installation dieses Forks eingerichtet werden.
+> **Empfehlung:** Ab 2.0.0-beta.2 nicht mehr nötig (siehe oben). Für ältere Versionen gilt:
+> Ohne Fix 1 und Fix 2 laufen USB300-Gateways instabil, und die CPU-Last ist deutlich erhöht.
 
 ---
 
