@@ -1,5 +1,17 @@
 # Changes and Feature List
 
+## Version 1.6.5
+* Library fixes built into the integration (`library_patches.py`), applied at
+  import time without modifying site-packages, so they are active right after
+  every Core update without an extra restart:
+  * eltakobus: RS485 reader loop sleeps 10 ms instead of 10 µs (CPU load),
+    `write_timeout` 0.1 s -> 0.5 s.
+  * esp2_gateway_adapter (USB300 / LAN, v1.6.x only): ESP3 packets that cannot
+    be converted (e.g. VLD radio packets, empty responses) are dropped instead
+    of killing the reader thread.
+  * enocean (v1.6.x only): `XMLParsedAsHTMLWarning` suppressed.
+* `scripts/patch_libraries.sh` is only needed for Fix 5 and older versions.
+
 ## Version 1.6.4
 * Order of requirements: `eltako14bus==0.0.61` is installed last. Home Assistant
   installs every requirement separately with `--upgrade`; installing
