@@ -16,13 +16,13 @@ und einem **USB300** (EnOcean-Funk) parallel.
 
 ## v2.0: Bibliothek eltako14bus 2.x
 
-Ab v2.0 nutzt der Fork `eltako14bus` 2.0.6 statt 0.0.61. Die Architektur des Forks bleibt
+Ab v2.0 nutzt der Fork `eltako14bus` 2.x statt 0.0.61 (beta.1/beta.2: 2.0.6, ab beta.3: 2.0.9). Die Architektur des Forks bleibt
 gleich. Entities, Unique-IDs und der Config-Eintrag sind identisch zu v1.6.x, ein Wechsel
 zwischen v1.6.4 und v2.0 geht ohne Migration (siehe `ROLLBACK.md`).
 
 | Thema | v1.6.x | v2.0 |
 |---|---|---|
-| Bibliothek | `eltako14bus` 0.0.61 + `esp2-gateway-adapter` + `enocean` | `eltako14bus` 2.0.6 |
+| Bibliothek | `eltako14bus` 0.0.61 + `esp2-gateway-adapter` + `enocean` | `eltako14bus` 2.0.9 |
 | USB300 / LAN | `esp2-gateway-adapter` (Fix 2 nötig) | ESP3-Transport von eltakobus |
 | `pyserial-asyncio` | indirekt über den Adapter | nicht mehr nötig (`serial_compat.py`) |
 | A5-10-06 (Heizung) | Bibliothek | eigene, byte-identische v1-Klasse (`eep_compat.py`) |
@@ -30,21 +30,21 @@ zwischen v1.6.4 und v2.0 geht ohne Migration (siehe `ROLLBACK.md`).
 | A5-04-03 Temperatur | ~1,4 °C zu hoch (Formelfehler) | nach EEP-Spezifikation |
 | A5-10-03 Sollwert | 8 °C zu niedrig | mit Bereichs-Offset 8–30 °C |
 
-**Was eltakobus 2.0.6 ändert und wie v2.0 damit umgeht:**
+**Was eltakobus 2.x ändert und wie v2.0 damit umgeht** (geprüft mit 2.0.6 und 2.0.9):
 - **ESP3-Speicherleck:** Jedes empfangene Paket (rund 260 Byte) und jede `RET_OK`-Antwort
   auf ein gesendetes Telegramm landet in einer unbegrenzten Queue, die niemand liest.
   `gateway.py` ersetzt sie durch eine verwerfende bzw. begrenzte Queue.
-- **Log-Meldungen:** `RET_OK` ohne Nutzdaten und EVENT-Pakete erzeugen in 2.0.6 je eine
+- **Log-Meldungen:** `RET_OK` ohne Nutzdaten und EVENT-Pakete erzeugen in 2.0.6 bis 2.0.9 je eine
   Warnung, also eine pro gesendetem Telegramm. Ein Filter unterdrückt genau diese zwei.
   Antworten mit Fehlercode bleiben sichtbar.
 - **Sendefehler:** `send()` wirft einen `ValueError`, wenn ein Telegramm nicht nach ESP3
   umgewandelt werden kann. Solche Fehler werden jetzt geloggt statt verschluckt.
-- **A5-10-06:** In 2.0.6 sind Enum-Namen, Konstruktor und die Bytes auf dem Bus anders
+- **A5-10-06:** In 2.x sind Enum-Namen, Konstruktor und die Bytes auf dem Bus anders
   (DB3 0x70/0x30/0x50/0x10, Status 0x80). Der Fork sendet weiterhin exakt die Telegramme
   von v1.6.x. Geprüft mit 96 Kodier- und 5 Dekodierfällen.
-- **`repr()`** der neuen Enums wirft in 2.0.6 einen `UnboundLocalError`. Nicht betroffen,
+- **`repr()`** der neuen Enums wirft in 2.0.6 einen `UnboundLocalError` (in 2.0.7 behoben). Nicht betroffen,
   da die Enums über `eep_compat.py` nicht verwendet werden.
-- **Busy-Loop** (`time.sleep(.00001)`) und `write_timeout=0.1` sind auch in 2.0.6 noch
+- **Busy-Loop** (`time.sleep(.00001)`) und `write_timeout=0.1` sind auch in 2.0.9 noch
   drin. Fix 1 und 4 aus `patch_libraries.sh` bleiben nötig und greifen unverändert.
 
 **Weitere Korrekturen in v2.0** (betreffen auch v1.6.x):

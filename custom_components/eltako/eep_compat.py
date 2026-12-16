@@ -103,7 +103,7 @@ class _HeatingCoolingV1(EEP):
         self._stand_by = stand_by
 
     def __repr__(self) -> str:
-        # eltakobus 2.0.6 enum __repr__ raises UnboundLocalError; keep our
+        # eltakobus 2.0.6 enum __repr__ raised UnboundLocalError (fixed in 2.0.7); keep our
         # own representation simple and safe for logging.
         return (f"A5_10_06(mode={self._mode.name}, target={self._target_temp:.1f}, "
                 f"current={self._current_temp:.1f}, stand_by={self._stand_by})")

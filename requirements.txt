@@ -1,6 +1,6 @@
 aiocoap
 pyserial>=3.4
-eltako14bus==2.0.6
+eltako14bus==2.0.9
 homeassistant
 termcolor
 StrEnum

@@ -32,7 +32,7 @@ from . import config_helpers
 # ----------------------------------------------------------------------
 # ESP3 transport (eltakobus 2.x): queue limits
 # ----------------------------------------------------------------------
-# With a receive callback set, eltakobus 2.0.6 still puts every received
+# With a receive callback set, eltakobus 2.x (checked up to 2.0.9) still puts every received
 # ESP3 packet into `received_packets` and every RESPONSE (e.g. RET_OK after
 # each sent telegram) into `_response_queue`. Both queues are unbounded and
 # only read by code paths this integration does not use (raw packet access,
@@ -87,7 +87,7 @@ ESP3_RESPONSE_QUEUE_SIZE = 8
 
 
 class _Esp3BenignLogFilter(logging.Filter):
-    """Drop two benign warnings eltakobus 2.0.6 logs for normal traffic.
+    """Drop two benign warnings eltakobus 2.x (up to 2.0.9) logs for normal traffic.
 
     * The USB300 acknowledges every sent telegram with RET_OK without payload
       -> "Ignoring unsupported ESP3 response payload length: 0"
@@ -109,7 +109,7 @@ _ESP3_LOG_FILTER = _Esp3BenignLogFilter()
 
 
 # Logger filters do not apply to records of child loggers, so the filter is
-# attached to every logger the ESP3 code of eltakobus 2.0.6 uses. The transport
+# attached to every logger the ESP3 code of eltakobus 2.x uses. The transport
 # hands its logger ("eltakobus.esp3_transport") to the message adapter.
 _ESP3_LOGGER_NAMES = ("eltakobus.esp3_transport", "eltakobus.esp3")
 

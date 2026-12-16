@@ -2,7 +2,7 @@
 
 Home Assistant 2026.12 reports ``pyserial-asyncio`` as deprecated and states
 that it "will stop working in Home Assistant 2027.2" (to be replaced by
-serialx). eltakobus 2.0.6 imports ``serial_asyncio`` at module level in
+serialx). eltakobus 2.x (up to 2.0.9) imports ``serial_asyncio`` at module level in
 ``eltakobus/serial.py`` but only uses it in the asyncio-based
 ``RS485SerialInterface`` - this integration uses the thread-based
 ``RS485SerialInterfaceV2`` (pyserial) and the ESP3 transports (pyserial /

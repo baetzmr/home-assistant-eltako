@@ -14,9 +14,9 @@
     "eltako"
   ],
   "requirements": [
-    "eltako14bus==2.0.6",
+    "eltako14bus==2.0.9",
     "pyserial>=3.4",
     "StrEnum"
   ],
-  "version": "2.0.0-beta.2"
+  "version": "2.0.0-beta.3"
 }

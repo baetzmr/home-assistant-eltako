@@ -1,5 +1,22 @@
 # Changes and Feature List
 
+## Version 2.0.0-beta.3
+* Library update `eltako14bus` 2.0.6 -> 2.0.9. No change to the integration code
+  apart from comments; entities, unique IDs and the config entry stay identical.
+* What 2.0.7 - 2.0.9 bring (relevant for this fork):
+  * `repr()` of library enums no longer raises `UnboundLocalError` (2.0.7).
+  * `None` for the ESP2 message delay / ESP3 reconnect timeout selects the
+    library default (2.0.9). Not used here: `message_delay` defaults to 0.01.
+  * Optional bounded ESP3 transmit queue (2.0.9). Default stays unbounded.
+  * New / corrected profiles (A5-20-01, A5-20-04, A5-12 encoding, A5-10-06 range
+    validation on encode). Not used by this setup; A5-10-06 is sent via
+    `eep_compat.py`.
+* Still present in 2.0.9 and therefore still handled by the integration: reader
+  busy loop and `write_timeout` 0.1 s (`library_patches.py`), unbounded ESP3
+  receive/response queues and the two benign ESP3 log warnings (`gateway.py`).
+* Checked: all telegrams the integration sends (A5-38-08, F6-02-01, H5-3F-7F,
+  A5-10-06) and the decoding of all used profiles are byte-identical to 2.0.6.
+
 ## Version 2.0.0-beta.2
 * Library fixes built into the integration (`library_patches.py`), applied at
   import time without modifying site-packages, so they are active right after
