@@ -1,5 +1,15 @@
 # Changes and Feature List
 
+## Version 2.0.0-beta.4
+* Fix: HA event types are v1-compatible again. With `eltako14bus` 2.x,
+  `str(AddressExpression)` returns upper case, so events built from the gateway
+  base ID changed from `eltako.gw_ff-b0-e9-00.…` to `eltako.gw_FF-B0-E9-00.…`.
+  * Automations triggering on the old event type no longer fired.
+  * With MariaDB/MySQL (case-insensitive collation) the recorder failed with
+    `Duplicate entry … for key 'ix_event_types_event_type'` and lost the commit.
+* `get_bus_event_type()` now always writes a base ID in lower case, as in v1.
+  Gateway numbers (`gw_1`) and the source/data parts are unchanged.
+
 ## Version 2.0.0-beta.3
 * Library update `eltako14bus` 2.0.6 -> 2.0.9. No change to the integration code
   apart from comments; entities, unique IDs and the config entry stay identical.

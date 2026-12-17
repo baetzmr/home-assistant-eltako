@@ -29,7 +29,7 @@ Dashboards.
 ## v2.0 (Beta) installieren
 
 1. Im Marketplace bei der Eltako-Integration Beta-Versionen zulassen und die neueste Beta-Version
-   installieren (aktuell **2.0.0-beta.3**).
+   installieren (aktuell **2.0.0-beta.4**).
 2. `ha core restart`. HA installiert dabei `eltako14bus` 2.0.9.
 3. Im Container (wie bisher): `bash /config/patch_libraries.sh`, dann `ha core restart`.
    Ab beta.2 wendet die Integration Fix 1 und 4 (Busy-Loop, `write_timeout`) selbst an, das Skript schadet aber nicht. Fix 2 und 3 werden mit

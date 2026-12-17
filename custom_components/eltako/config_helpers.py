@@ -192,8 +192,24 @@ def get_device_name(dev_name: str, dev_id: AddressExpression, general_config: di
 def get_id_from_name(dev_name: str) -> AddressExpression:
     return int(dev_name.split('(Id: ')[1].split(',')[0])
     
+def _format_gateway_id_for_event(gateway_id) -> str:
+    """Gateway-Teil der Event-ID wie in v1 (eltako14bus < 2.0.9) formatieren.
+
+    Ab eltako14bus 2.0.9 liefert str(AddressExpression) Grossbuchstaben
+    (FF-B0-E9-00), vorher Kleinbuchstaben (ff-b0-e9-00). Damit bestehende
+    Automationen und Recorder-Eintraege (event_types) weiter passen, wird
+    eine Base-ID hier immer klein geschrieben. Gateway-Nummern (int) bleiben
+    unveraendert.
+    """
+    if isinstance(gateway_id, AddressExpression):
+        result = b2a(gateway_id[0], '-').lower()
+        if gateway_id[1] is not None:
+            result += f" {gateway_id[1]}"
+        return result
+    return str(gateway_id)
+
 def get_bus_event_type(gateway_id: int, function_id: str, source_id: AddressExpression = None, data: str=None) -> str:
-    event_id = f"{DOMAIN}.gw_{gateway_id}.{function_id}"
+    event_id = f"{DOMAIN}.gw_{_format_gateway_id_for_event(gateway_id)}.{function_id}"
     
     # add source id e.g. switch id
     if source_id is not None:
