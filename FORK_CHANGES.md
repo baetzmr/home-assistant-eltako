@@ -45,7 +45,15 @@ zwischen v1.6.4 und v2.0 geht ohne Migration (siehe `ROLLBACK.md`).
 - **`repr()`** der neuen Enums wirft in 2.0.6 einen `UnboundLocalError` (in 2.0.7 behoben). Nicht betroffen,
   da die Enums über `eep_compat.py` nicht verwendet werden.
 - **Busy-Loop** (`time.sleep(.00001)`) und `write_timeout=0.1` sind auch in 2.0.9 noch
-  drin. Fix 1 und 4 aus `patch_libraries.sh` bleiben nötig und greifen unverändert.
+  drin. Ab 2.0.0-beta.2 wendet die Integration die Korrekturen selbst an
+  (`library_patches.py`), das Patch-Skript ist dafür nicht mehr nötig.
+- **Event-Namen:** `str(AddressExpression)` liefert in 2.x Großbuchstaben. Damit Automationen
+  und Recorder-Einträge passen, schreibt `get_bus_event_type()` die Base-ID seit beta.4 wieder
+  klein wie in v1 (`eltako.gw_ff-b0-e9-00.…`).
+- **Fremde Funktelegramme:** Telegramme mit anderer RORG als F6/D5/A5/D2 (z. B. Teach-in D4)
+  landen in 2.0.9 im Antwort-Konverter und erzeugen „Ignoring ESP3 response conversion error:
+  'RadioTelegram' object has no attribute 'return_code'“. Die Integration kann sie ohnehin
+  nicht verwenden; der ESP3-Logfilter blendet die Meldung seit beta.5 aus.
 
 **Weitere Korrekturen in v2.0** (betreffen auch v1.6.x):
 - Beim Wiederherstellen nach einem Neustart wurde der angezeigte Wert (z. B. km/h) als

@@ -1,5 +1,14 @@
 # Changes and Feature List
 
+## Version 2.0.0-beta.5
+* Log: the ESP3 log filter also drops "Ignoring ESP3 response conversion error:
+  'RadioTelegram' object has no attribute 'return_code'". `eltako14bus` 2.0.9
+  routes radio telegrams with a RORG other than F6/D5/A5/D2 (e.g. teach-in D4,
+  usually foreign devices in range) to its response converter. The integration
+  cannot use these telegrams anyway; error responses are still logged.
+* Docs: fallback version is v1.6.5 (`ROLLBACK.md`); `FORK_CHANGES.md` updated
+  (library fixes built in since beta.2, event names, foreign telegrams).
+
 ## Version 2.0.0-beta.4
 * Fix: HA event types are v1-compatible again. With `eltako14bus` 2.x,
   `str(AddressExpression)` returns upper case, so events built from the gateway

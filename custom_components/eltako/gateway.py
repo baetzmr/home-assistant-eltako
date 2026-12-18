@@ -87,12 +87,17 @@ ESP3_RESPONSE_QUEUE_SIZE = 8
 
 
 class _Esp3BenignLogFilter(logging.Filter):
-    """Drop two benign warnings eltakobus 2.x (up to 2.0.9) logs for normal traffic.
+    """Drop three benign warnings eltakobus 2.x (up to 2.0.9) logs for normal traffic.
 
     * The USB300 acknowledges every sent telegram with RET_OK without payload
       -> "Ignoring unsupported ESP3 response payload length: 0"
     * ESP3 EVENT packets go through the response converter
       -> "Ignoring ESP3 response conversion error: 'ESP3Event' object ..."
+    * Radio telegrams with a RORG other than F6/D5/A5/D2 (e.g. teach-in D4,
+      signal D0, MSC D1 - typically foreign devices in range) also end up in
+      the response converter and cannot be used by the integration anyway
+      -> "Ignoring ESP3 response conversion error: 'RadioTelegram' object has
+         no attribute 'return_code'"
     Responses with an error return code are still logged.
     """
 
@@ -101,7 +106,12 @@ class _Esp3BenignLogFilter(logging.Filter):
         if msg == "Ignoring unsupported ESP3 response payload length: %d":
             return not (record.args and record.args[0] == 0)
         if msg == "Ignoring ESP3 response conversion error: %s":
-            return "ESP3Event" not in str(record.args[0] if record.args else "")
+            err = str(record.args[0] if record.args else "")
+            if "ESP3Event" in err:
+                return False
+            if "RadioTelegram" in err and "return_code" in err:
+                return False
+            return True
         return True
 
 

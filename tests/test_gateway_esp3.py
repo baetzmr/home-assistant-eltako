@@ -86,12 +86,15 @@ class TestGatewayEsp3(unittest.TestCase):
         try:
             bus._handle_frame(ESP3Frame(ESP3PacketType.RESPONSE, b'\x00'))          # RET_OK after send
             bus._handle_frame(ESP3Frame(ESP3PacketType.EVENT, b'\x02'))             # event packet
+            bus._handle_frame(ESP3Frame(ESP3PacketType.RADIO_ERP1,                  # foreign UTE teach-in
+                                        b'\xd4' + bytes(7) + b'\x01\x02\x03\x04\x00'))
             bus._handle_frame(ESP3Frame(ESP3PacketType.RESPONSE, b'\x02'))          # RET_NOT_SUPPORTED
         finally:
             root.removeHandler(h)
         text = "\n".join(records)
         self.assertNotIn("payload length: 0", text)
         self.assertNotIn("ESP3Event", text)
+        self.assertNotIn("RadioTelegram", text)
         self.assertIn("return code 2", text)
 
     def test_filter_installed_once(self):
