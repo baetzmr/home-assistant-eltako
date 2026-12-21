@@ -1,5 +1,24 @@
 # Changes and Feature List
 
+## Version 2.1.0-beta.2
+* Panel: a device is known if it is configured on *any* gateway. Telegrams of a device
+  configured on another gateway show its name and "konfiguriert an Gateway n" instead
+  of "unbekannt".
+* FAM14 radio ids are learned from the traffic: the FAM14 repeats bus status telegrams
+  by radio with its base id + bus position (e.g. FF-A6-49-8C = bus position 0C). After
+  two consistent observations such telegrams are shown with the bus device's name.
+* The same telegram received by several gateways (radio sensor via USB300 and via the
+  FAM14 on the bus, bus pushbutton repeated by radio, ...) is one event. The telegram
+  list shows one line per event with all receiving gateways and the delay
+  ("Doppelte zusammenfassen", can be switched off).
+* New tab "Empfang": per device the share of its events each gateway received and the
+  average delay - shows which devices are covered twice and which reception is weak.
+* New tab "Bus": bus actuators (00-00-00-nn) recognised by their status telegrams,
+  compared with the configuration (reported / not yet reported / not configured).
+  Works without FAM14 polls; nothing is queried, the bus is never locked.
+* Names are resolved under the lock, decoding runs afterwards: the bus threads never
+  wait for the panel.
+
 ## Version 2.1.0-beta.1
 * New, optional admin panel **Eltako** in the sidebar (`general_settings: enable_panel: true`,
   off by default). Plain web component, no build step, no extra requirements.

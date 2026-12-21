@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from eltakobus.message import (EltakoDiscoveryReply, EltakoPoll, RPSMessage,
+from eltakobus.message import (EltakoDiscoveryReply, EltakoPoll, EltakoWrappedRPS, RPSMessage,
                                Regular4BSMessage)
 from eltakobus.util import AddressExpression
 
@@ -20,22 +20,49 @@ CONFIG = {
         "id": 1, "device_type": "fgw14usb", "base_id": "EF-00-00-00",
         "devices": {
             "light": [{"id": "00-00-00-01", "name": "Licht Diele", "eep": "M5-38-08",
-                       "sender": {"id": "EF-00-00-01", "eep": "A5-38-08"}}],
+                       "sender": {"id": "EF-00-00-01", "eep": "A5-38-08"}},
+                      {"id": "00-00-00-0C", "name": "Licht Kueche", "eep": "M5-38-08",
+                       "sender": {"id": "EF-00-00-0C", "eep": "A5-38-08"}},
+                      {"id": "00-00-00-14", "name": "Licht Reserve", "eep": "M5-38-08",
+                       "sender": {"id": "EF-00-00-14", "eep": "A5-38-08"}}],
             "binary_sensor": [{"id": "00-33-D0-3A", "name": "Taster Diele", "eep": "F6-02-01"}],
+        },
+    }, {
+        "id": 2, "device_type": "enocean-usb300", "base_id": "FF-B0-E9-00",
+        "devices": {
+            "binary_sensor": [{"id": "05-92-14-60", "name": "Tracker Markus", "eep": "A5-07-01"}],
+            "switch": [{"id": "FF-C6-04-02", "name": "Dachfenster Zu", "eep": "M5-38-08",
+                        "sender": {"id": "FF-B0-E9-2F", "eep": "A5-38-08"}}],
         },
     }]
 }
 
 
-def make(loop=None):
+def _gw(dev_id, dev_type, protocol, base):
+    return SimpleNamespace(dev_id=dev_id, dev_name=f"EnOcean Gateway - {dev_type.value} (Id: {dev_id}, BaseId: {base})",
+                           dev_type=dev_type, native_protocol=protocol,
+                           base_id=AddressExpression.parse(base), serial_path=f"/dev/gw{dev_id}",
+                           _bus=SimpleNamespace(is_active=lambda: True))
+
+
+def make(loop=None, both=False):
     hass = SimpleNamespace(data={DATA_ELTAKO: {ELTAKO_CONFIG: CONFIG}}, loop=loop or mock.Mock())
-    gw = SimpleNamespace(dev_id=1, dev_name="EnOcean Gateway - fgw14usb (Id: 1, BaseId: EF-00-00-00)",
-                         dev_type=GatewayDeviceType.GatewayEltakoFGW14USB, native_protocol="ESP2",
-                         base_id=AddressExpression.parse("EF-00-00-00"), serial_path="/dev/fgw14",
-                         _bus=SimpleNamespace(is_active=lambda: True))
+    gw = _gw(1, GatewayDeviceType.GatewayEltakoFGW14USB, "ESP2", "EF-00-00-00")
     m = mon.TelegramMonitor(hass)
     m.register_gateway(gw)
-    return m, gw
+    if not both:
+        return m, gw
+    radio = _gw(2, GatewayDeviceType.USB300, "ESP3", "FF-B0-E9-00")
+    m.register_gateway(radio)
+    return m, gw, radio
+
+
+def rps(addr, data=b"\x70", status=0x30):
+    return RPSMessage(A(addr), status, data)
+
+
+def bus_status(pos, data=b"\x70"):
+    return EltakoWrappedRPS(bytes([0, 0, 0, pos]), 0x30, data)
 
 
 class TestMonitor(unittest.TestCase):
@@ -171,6 +198,127 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(m.overview()["gateways"], [])
         m.register_gateway(gw)            # set up again after unload
         self.assertEqual(m.overview()["gateways"][0]["rx_total"], 1)
+
+
+class TestEvents(unittest.TestCase):
+    """Several gateways, the FAM14 repeating telegrams between bus and radio."""
+
+    def test_device_of_other_gateway_is_known(self):
+        m, bus, radio = make(both=True)
+        m.record_received(bus, Regular4BSMessage(A("05921460"), 0x00, A("7500F00F")))
+        row = m.telegrams()[0]
+        self.assertEqual(row["name"], "Tracker Markus")
+        self.assertEqual(row["via"], "other")
+        self.assertEqual(row["configured_gw"], 2)
+        self.assertTrue(row["known"])
+        self.assertIsNotNone(row["decoded"])
+        self.assertEqual(m.overview()["gateways"][0]["unknown_addresses"], [])
+
+    def test_same_telegram_on_both_gateways_is_one_event(self):
+        m, bus, radio = make(both=True)
+        msg = Regular4BSMessage(A("05921460"), 0x00, A("7500F00F"))
+        m.record_received(radio, msg)
+        m.record_received(bus, msg)
+        first, second = m.telegrams()
+        self.assertIsNone(first["dup_of"])
+        self.assertEqual(second["dup_of"], first["seq"])
+        self.assertEqual(second["event"], first["event"])
+        self.assertGreaterEqual(second["delay_ms"], 0)
+        dev = next(d for d in m.reception()["devices"] if d["address"] == "05-92-14-60")
+        self.assertEqual(dev["events"], 1)
+        self.assertEqual(dev["per_gw"], {"2": 1, "1": 1})
+        self.assertIn("1", dev["delay_ms"])
+
+    def test_different_data_or_late_is_not_merged(self):
+        m, bus, radio = make(both=True)
+        m.record_received(radio, Regular4BSMessage(A("05921460"), 0x00, A("7500F00F")))
+        m.record_received(bus, Regular4BSMessage(A("05921460"), 0x00, A("7600F00F")))   # other data
+        with mock.patch.object(mon.time, "time", return_value=mon.time.time() + mon.EVENT_WINDOW + 1):
+            m.record_received(bus, Regular4BSMessage(A("05921460"), 0x00, A("7500F00F")))  # too late
+        self.assertTrue(all(r["dup_of"] is None for r in m.telegrams()))
+        dev = next(d for d in m.reception()["devices"] if d["address"] == "05-92-14-60")
+        self.assertEqual(dev["events"], 3)
+
+    def test_same_gateway_twice_is_not_merged(self):
+        m, bus, radio = make(both=True)
+        m.record_received(bus, rps("0033D03A"))
+        m.record_received(bus, rps("0033D03A"))         # repeated telegram, same gateway
+        self.assertTrue(all(r["dup_of"] is None for r in m.telegrams()))
+
+    def test_fam14_radio_id_is_learned(self):
+        m, bus, radio = make(both=True)
+        # status of bus position 0C on the bus, FAM14 repeats it by radio as FF-A6-49-8C
+        for data in (b"\x70", b"\x50"):
+            m.record_received(bus, bus_status(0x0C, data))
+            m.record_received(radio, rps("FFA6498C", data))
+        self.assertEqual(m.overview()["gateways"][0]["fam14_base_id"], "FF-A6-49-80")
+        rows = m.telegrams()
+        self.assertEqual(rows[-1]["name"], "Licht Kueche")
+        self.assertEqual(rows[-1]["via"], "fam14")
+        self.assertEqual(rows[-1]["bus_address"], "00-00-00-0C")
+        self.assertEqual(rows[-1]["dup_of"], rows[-2]["seq"])
+        # radio id of another position resolves without having been seen before
+        m.record_received(radio, rps("FFA64981", b"\x30"))
+        self.assertEqual(m.telegrams()[-1]["name"], "Licht Diele")
+        self.assertNotIn("FF-A6-49-8C", [u["address"] for u in m.overview()["gateways"][1]["unknown_addresses"]])
+
+    def test_fam14_needs_consistent_pattern(self):
+        m, bus, radio = make(both=True)
+        # radio id that does not fit base + position (lower 7 bits not 0)
+        for data in (b"\x70", b"\x50", b"\x70"):
+            m.record_received(bus, bus_status(0x0C, data))
+            m.record_received(radio, rps("FFA64990", data))
+        self.assertIsNone(m.overview()["gateways"][0]["fam14_base_id"])
+        # only one observation is not enough
+        m2, bus2, radio2 = make(both=True)
+        m2.record_received(bus2, bus_status(0x0C, b"\x70"))
+        m2.record_received(radio2, rps("FFA6498C", b"\x70"))
+        self.assertIsNone(m2.overview()["gateways"][0]["fam14_base_id"])
+
+    def test_sent_telegram_and_its_echo(self):
+        m, bus, radio = make(both=True)
+        msg = Regular4BSMessage(A("FFB0E92F"), 0x00, A("01000009"), outgoing=True)
+        m.record_sent(radio, msg)
+        m.record_received(bus, Regular4BSMessage(A("FFB0E92F"), 0x00, A("01000009")))
+        sent, echo = m.telegrams()
+        self.assertEqual(echo["dup_of"], sent["seq"])
+        self.assertEqual(echo["name"], "Dachfenster Zu")
+        self.assertEqual(m.reception()["devices"], [])   # sending is not reception
+
+    def test_bus_overview(self):
+        m, bus, radio = make(both=True)
+        m.record_received(bus, bus_status(0x01))
+        m.record_received(bus, bus_status(0x01, b"\x50"))
+        m.record_received(bus, bus_status(0x22))           # not configured
+        m.record_received(bus, rps("0033D03A"))            # pushbutton: no bus actuator
+        g = m.bus()["gateways"]
+        self.assertEqual(len(g), 1)                         # only the bus gateway
+        pos = {p["position"]: p for p in g[0]["positions"]}
+        self.assertTrue(pos[0x01]["seen"] and pos[0x01]["configured"])
+        self.assertEqual(pos[0x01]["count"], 2)
+        self.assertEqual(pos[0x01]["names"], ["Licht Diele"])
+        self.assertTrue(pos[0x0C]["configured"] and not pos[0x0C]["seen"])
+        self.assertTrue(pos[0x22]["seen"] and not pos[0x22]["configured"])
+        self.assertNotIn(0x3A, pos)
+        self.assertEqual(m.overview()["gateways"][0]["bus_seen"], 2)
+
+    def test_threads_with_events(self):
+        m, bus, radio = make(both=True)
+        msgs = [Regular4BSMessage(A("05921460"), 0x00, bytes([i % 256, 0, 0xF0, 0x0F])) for i in range(2000)]
+
+        def run(gw):
+            for msg in msgs:
+                m.record_received(gw, msg)
+
+        threads = [threading.Thread(target=run, args=(g,)) for g in (bus, radio)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        dev = next(d for d in m.reception()["devices"] if d["address"] == "05-92-14-60")
+        self.assertEqual(sum(dev["per_gw"].values()), 4000)
+        self.assertGreaterEqual(dev["events"], 2000)
+        m.telegrams(limit=mon.RING_SIZE)
 
 
 class TestGatewayHook(unittest.TestCase):

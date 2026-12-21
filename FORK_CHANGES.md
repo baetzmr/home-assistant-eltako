@@ -91,6 +91,12 @@ eltako:
 - **Unbekannte Absender:** Adressen, die Telegramme schicken, aber nicht konfiguriert sind.
 - **Live-Telegramme** beider Gateways in beide Richtungen, mit Gerätename und dekodierten Werten,
   Filter, Pause und Detailansicht.
+- **Ab beta.2:** Geräte gelten als bekannt, wenn sie an irgendeinem Gateway konfiguriert sind.
+  Dasselbe Telegramm an mehreren Gateways wird zu einem Ereignis zusammengefasst (mit Versatz).
+  Die FAM14-Funk-ID (Base-ID + Bus-Position) wird aus dem Verkehr gelernt.
+- **Tab „Empfang“:** pro Gerät, welcher Anteil seiner Telegramme an welchem Gateway ankommt.
+- **Tab „Bus“:** Aktoren am 14er-Bus, erkannt an ihren Statusmeldungen, abgeglichen mit der
+  Konfiguration. Funktioniert auch ohne FAM14-Polls, der Bus wird nie gesperrt.
 
 Technik: `monitor.py` hält die letzten 1000 Telegramme im Speicher (nichts in der Datenbank).
 Im Bus-Thread wird nur unter einem Lock gezählt und angehängt, ohne I/O und ohne Dekodierung.

@@ -6,16 +6,23 @@ send and shows it in a panel in the Home Assistant sidebar:
 
 * gateway status: connection, telegrams per minute, last activity,
 * live telegrams of all gateways (ring buffer, newest first), decoded with
-  the EEP of the configured device,
-* FAM14 bus polling: number of polls and the bus positions asked
-  (basis of a passive bus scan).
+  the EEP of the configured device - on whichever gateway it is configured,
+* events: the same telegram received by several gateways (e.g. a radio
+  sensor via USB300 *and* via the FAM14 onto the bus) is one event,
+* FAM14 radio ids: the FAM14 repeats bus status telegrams by radio with its
+  own base id (base + bus position). The base id is learned from the traffic
+  (same telegram on the bus and by radio within a few 100 ms),
+* reception per device: which gateway received how many of its events,
+* bus actuators seen by their status telegrams (00-00-00-nn) compared with
+  the configuration; FAM14 polls are counted if a gateway passes them on.
 
 Thread model: ``record_*`` is called from the reader threads of the bus
 library (RS485 / ESP3) and from the HA event loop. It only takes a lock,
-updates counters and appends to a deque - no I/O, no decoding, nothing that
-can block. Every exception is swallowed: the monitor must never be able to
-disturb the reception of telegrams. Subscribers are notified in the event
-loop, batched, via ``call_soon_threadsafe``.
+does dictionary look-ups, updates counters and appends to deques - no I/O,
+no decoding, nothing that can block. Every exception is swallowed: the
+monitor must never be able to disturb the reception of telegrams.
+Subscribers are notified in the event loop, batched, via
+``call_soon_threadsafe``.
 """
 
 from __future__ import annotations
@@ -31,13 +38,12 @@ from typing import TYPE_CHECKING, Any, Callable
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
+from homeassistant.const import CONF_DEVICES, CONF_ID, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 
 from eltakobus.eep import EEP
 from eltakobus.message import EltakoDiscoveryReply, EltakoPoll
 from eltakobus.util import b2s
-
-from homeassistant.const import CONF_DEVICES, CONF_ID, CONF_NAME
 
 from .const import (CONF_EEP, CONF_GATEWAY, CONF_SENDER, DATA_ELTAKO, ELTAKO_CONFIG, GATEWAY_DEFAULT_NAME,
                     LOGGER, OLD_GATEWAY_DEFAULT_NAME)
@@ -57,10 +63,19 @@ RATE_BUCKET_SECONDS = 10    # telegrams per minute = sum of the last 6 buckets
 RATE_BUCKETS = 6
 PUSH_BATCH_SECONDS = 0.25   # subscribers get new telegrams at most 4x per second
 
+EVENT_WINDOW = 1.0          # same telegram on another gateway within 1 s = same event
+FAM14_WINDOW = 0.5          # bus status <-> FAM14 radio repeat
+FAM14_VOTES = 2             # consistent observations before a FAM14 base id is used
+RECENT_EVENTS = 128
+
 WS_OVERVIEW = "eltako/monitor/overview"
 WS_TELEGRAMS = "eltako/monitor/telegrams"
 WS_SUBSCRIBE = "eltako/monitor/subscribe"
 WS_CLEAR = "eltako/monitor/clear"
+WS_RECEPTION = "eltako/monitor/reception"
+WS_BUS = "eltako/monitor/bus"
+
+BUS_PREFIX = b"\x00\x00\x00"
 
 
 # ----------------------------------------------------------------------------
@@ -91,10 +106,18 @@ def _address_str(address: Any) -> str | None:
     return None
 
 
+def _addr_int(address: str) -> int:
+    return int(address.replace("-", ""), 16)
+
+
+def _int_addr(value: int) -> str:
+    return b2s(value.to_bytes(4, "big")).upper()
+
+
 def _hex(value: Any) -> str | None:
     if isinstance(value, (bytes, bytearray)):
         return bytes(value).hex(" ").upper()
-    if isinstance(value, int):
+    if isinstance(value, int) and not isinstance(value, bool):
         return f"{value:02X}"
     return None
 
@@ -190,6 +213,35 @@ class _GatewayStats:
     polled_positions: dict[int, float] = field(default_factory=dict)
     discovery: dict[int, dict] = field(default_factory=dict)
     unknown_addresses: dict[str, list] = field(default_factory=dict)   # addr -> [count, last]
+    bus_seen: dict[int, list] = field(default_factory=dict)            # position -> [count, last, type]
+
+    @property
+    def is_bus(self) -> bool:
+        return getattr(self.gateway, "native_protocol", "") == "ESP2"
+
+
+@dataclass
+class _Event:
+    """One telegram, possibly received by several gateways."""
+    id: int
+    ts: float
+    key: tuple
+    payload: tuple
+    first_seq: int
+    first_gw: int
+    first_addr: str | None
+    first_is_bus: bool
+    sent: bool
+    gws: dict[int, float] = field(default_factory=dict)
+
+
+@dataclass
+class _Reception:
+    events: int = 0
+    per_gw: dict[int, int] = field(default_factory=dict)
+    delay: dict[int, list] = field(default_factory=dict)     # gw -> [sum_s, n]
+    last: float = 0.0
+    addresses: set = field(default_factory=set)
 
 
 # ----------------------------------------------------------------------------
@@ -211,6 +263,12 @@ class TelegramMonitor:
         self._subscribers: dict[Any, Callable[[list[dict]], None]] = {}
         self._pending: list[dict] = []
         self._flush_scheduled = False
+        self._events: deque[_Event] = deque(maxlen=RECENT_EVENTS)
+        self._event_seq = 0
+        self._reception: dict[tuple, _Reception] = {}
+        # FAM14 radio base ids: bus gateway id -> {"base": int, "radio_gw": int, "since": ts}
+        self._fam14: dict[int, dict] = {}
+        self._fam14_votes: dict[tuple, int] = {}
         self.started = time.time()
 
     # -- gateways -------------------------------------------------------------
@@ -265,6 +323,37 @@ class TelegramMonitor:
             result[key] = _DeviceInfo(name=name, platform=platform, eep_name=str(eep_name) if eep_name else None,
                                       role=role, eep=eep)
 
+    # -- address resolution (caller holds the lock) ---------------------------
+
+    def _resolve(self, gw_id: int, address: str | None) -> tuple[tuple, _DeviceInfo | None, str | None]:
+        """Identity of a sender: (key, device info, via).
+
+        key  = (gateway id where it is configured, address) - the same device
+               has the same key on every gateway.
+        via  = None (configured on this gateway), "fam14" (radio repeat of a
+               bus telegram by the FAM14) or "other" (configured on another
+               gateway).
+        """
+        if address is None:
+            return ("?", None), None, None
+        stats = self._gateways.get(gw_id)
+        if stats is not None and address in stats.devices:
+            return (gw_id, address), stats.devices[address], None
+        # FAM14 radio id: base + bus position -> bus device 00-00-00-nn
+        if self._fam14:
+            value = _addr_int(address)
+            for bus_gw, learned in self._fam14.items():
+                offset = value - learned["base"]
+                if 0 < offset < 0x80:
+                    bus_addr = _int_addr(offset)
+                    bus_stats = self._gateways.get(bus_gw)
+                    info = bus_stats.devices.get(bus_addr) if bus_stats else None
+                    return (bus_gw, bus_addr), info, "fam14"
+        for other_id, other in self._gateways.items():
+            if other_id != gw_id and address in other.devices:
+                return (other_id, address), other.devices[address], "other"
+        return ("?", address), None, None
+
     # -- recording (any thread) ------------------------------------------------
 
     def record_received(self, gateway: "EnOceanGateway", message: Any) -> None:
@@ -314,10 +403,6 @@ class TelegramMonitor:
                     position = message.reported_address
                 elif isinstance(raw_address, int) and not isinstance(raw_address, bool):
                     position = raw_address
-                if direction == "rx" and address and address not in stats.devices:
-                    seen = stats.unknown_addresses.setdefault(address, [0, now])
-                    seen[0] += 1
-                    seen[1] = now
 
                 self._seq += 1
                 entry = {
@@ -331,8 +416,19 @@ class TelegramMonitor:
                     "org": _hex(getattr(message, "org", None)),
                     "data": _hex(getattr(message, "data", None)),
                     "status": _hex(getattr(message, "status", None)),
+                    "event": None,
+                    "dup_of": None,
+                    "delay_ms": None,
                     "_msg": message,
                 }
+                if address is not None:
+                    if direction == "rx" and stats.is_bus and bytes(raw_address[:3]) == BUS_PREFIX:
+                        seen = stats.bus_seen.setdefault(raw_address[3], [0, now, entry["type"]])
+                        seen[0] += 1
+                        seen[1] = now
+                        seen[2] = entry["type"]
+                    self._track_event(entry, stats, now)
+
                 self._ring.append(entry)
                 if self._subscribers:
                     self._pending.append(entry)
@@ -344,6 +440,95 @@ class TelegramMonitor:
                 self._schedule_flush()
         except Exception:  # noqa: BLE001 - must never disturb the bus thread
             LOGGER.debug("[Monitor] Telegram could not be recorded.", exc_info=True)
+
+    # -- events (caller holds the lock) ----------------------------------------
+
+    def _track_event(self, entry: dict, stats: _GatewayStats, now: float) -> None:
+        gw_id = entry["gw"]
+        address = entry["address"]
+        payload = (entry["org"], entry["data"])
+        key, info, _via = self._resolve(gw_id, address)
+
+        if entry["dir"] == "rx" and info is None:
+            seen = stats.unknown_addresses.setdefault(address, [0, now])
+            seen[0] += 1
+            seen[1] = now
+
+        event = self._match_event(now, gw_id, key, payload)
+        if event is None and entry["dir"] == "rx" and self._learn_fam14(now, gw_id, stats.is_bus, address, payload):
+            key, info, _via = self._resolve(gw_id, address)
+            event = self._match_event(now, gw_id, key, payload)
+
+        if event is None:
+            self._event_seq += 1
+            event = _Event(id=self._event_seq, ts=now, key=key, payload=payload, first_seq=entry["seq"],
+                           first_gw=gw_id, first_addr=address, first_is_bus=stats.is_bus,
+                           sent=entry["dir"] == "tx", gws={gw_id: now})
+            self._events.append(event)
+            entry["event"] = event.id
+            if not event.sent and key[0] != "?":
+                rec = self._reception.setdefault(key, _Reception())
+                rec.events += 1
+                rec.per_gw[gw_id] = rec.per_gw.get(gw_id, 0) + 1
+                rec.last = now
+                rec.addresses.add((gw_id, address))
+            return
+
+        event.gws[gw_id] = now
+        entry["event"] = event.id
+        entry["dup_of"] = event.first_seq
+        entry["delay_ms"] = round((now - event.ts) * 1000)
+        if not event.sent and key[0] != "?":
+            rec = self._reception.setdefault(key, _Reception())
+            rec.per_gw[gw_id] = rec.per_gw.get(gw_id, 0) + 1
+            delay = rec.delay.setdefault(gw_id, [0.0, 0])
+            delay[0] += now - event.ts
+            delay[1] += 1
+            rec.last = now
+            rec.addresses.add((gw_id, address))
+
+    def _match_event(self, now: float, gw_id: int, key: tuple, payload: tuple) -> _Event | None:
+        if key[0] == "?" and key[1] is None:
+            return None
+        for event in reversed(self._events):
+            if now - event.ts > EVENT_WINDOW:
+                break
+            if gw_id not in event.gws and event.key == key and event.payload == payload:
+                return event
+        return None
+
+    def _learn_fam14(self, now: float, gw_id: int, is_bus: bool, address: str, payload: tuple) -> bool:
+        """Learn the FAM14 radio base id from a bus status telegram and its radio repeat.
+
+        The FAM14 repeats status telegrams of bus position n by radio with
+        the id <base> + n (base: FF-xx-xx-x0 with the lower 7 bits 0).
+        """
+        value = _addr_int(address)
+        for event in reversed(self._events):
+            if now - event.ts > FAM14_WINDOW:
+                break
+            if event.sent or event.first_gw == gw_id or event.payload != payload or event.first_addr is None:
+                continue
+            if is_bus and not event.first_is_bus:
+                bus_gw, bus_value, radio_gw, radio_value = gw_id, value, event.first_gw, _addr_int(event.first_addr)
+            elif not is_bus and event.first_is_bus:
+                bus_gw, bus_value, radio_gw, radio_value = event.first_gw, _addr_int(event.first_addr), gw_id, value
+            else:
+                continue
+            if not (0 < bus_value < 0x80) or (radio_value >> 24) != 0xFF:
+                continue
+            base = radio_value - bus_value
+            if base & 0x7F:
+                continue
+            vote = (bus_gw, base, radio_gw)
+            self._fam14_votes[vote] = self._fam14_votes.get(vote, 0) + 1
+            if self._fam14_votes[vote] >= FAM14_VOTES and bus_gw not in self._fam14:
+                self._fam14[bus_gw] = {"base": base, "radio_gw": radio_gw, "since": now}
+                LOGGER.info("[Monitor] FAM14 radio base id of gateway %s learned: %s", bus_gw, _int_addr(base))
+                return True
+        return False
+
+    # -- push to subscribers ---------------------------------------------------
 
     def _schedule_flush(self) -> None:
         loop = self.hass.loop
@@ -364,89 +549,177 @@ class TelegramMonitor:
             pending, self._pending = self._pending, []
             self._flush_scheduled = False
             subscribers = list(self._subscribers.values())
-        if not pending or not subscribers:
-            return
-        rows = [self._row(e) for e in pending]
+        rows = self._rows(pending) if pending and subscribers else []
         for send in subscribers:
+            if not rows:
+                break
             try:
                 send(rows)
             except Exception:  # noqa: BLE001
                 LOGGER.debug("[Monitor] Subscriber failed.", exc_info=True)
 
-    # -- views (event loop) ----------------------------------------------------
+    # -- views (event loop, caller holds the lock) -----------------------------
 
-    def _row(self, entry: dict) -> dict:
-        """Serializable view of a ring entry incl. device name and decoding."""
-        if "_view" in entry:
-            return entry["_view"]
-        stats = self._gateways.get(entry["gw"])
-        info = stats.devices.get(entry["address"]) if stats and entry["address"] else None
+    def _gw_name(self, gw_id: Any) -> str:
+        stats = self._gateways.get(gw_id) or self._retired.get(gw_id)
+        return _gateway_label(stats.gateway) if stats else f"Gateway {gw_id}"
+
+    def _rows(self, entries: list[dict]) -> list[dict]:
+        """Serializable views of ring entries (event loop, without the lock held).
+
+        Names are resolved under the lock (dictionary look-ups only); decoding
+        and serializing run afterwards so the bus threads never wait for it.
+        """
+        with self._lock:
+            prepared = [(e, e.get("_view") or self._row_prepare(e)) for e in entries]
+        rows = []
+        for entry, row in prepared:
+            if "_view" not in entry:
+                eep = row.pop("_eep", None)
+                row["decoded"] = _decode(eep, entry["_msg"]) if eep is not None else None
+                try:
+                    row["raw"] = entry["_msg"].serialize().hex(" ").upper()
+                except Exception:  # noqa: BLE001
+                    row["raw"] = None
+                entry["_view"] = row      # built once, entries are immutable
+            rows.append(entry["_view"])
+        return rows
+
+    def _row_prepare(self, entry: dict) -> dict:
+        """Row without decoding; caller holds the lock."""
         row = {k: v for k, v in entry.items() if not k.startswith("_")}
-        row["gw_name"] = _gateway_label(stats.gateway) if stats else f"Gateway {entry['gw']}"
+        row["gw_name"] = self._gw_name(entry["gw"])
+        key, info, via = self._resolve(entry["gw"], entry["address"])
+        row["via"] = via
+        row["configured_gw"] = key[0] if key[0] not in ("?", entry["gw"]) else None
+        row["configured_gw_name"] = self._gw_name(key[0]) if row["configured_gw"] is not None else None
+        row["bus_address"] = key[1] if via == "fam14" else None
         if info:
             row["name"] = info.name
             row["platform"] = info.platform
             row["eep"] = info.eep_name
             row["role"] = info.role
-            row["decoded"] = _decode(info.eep, entry["_msg"])
+            row["_eep"] = info.eep
         else:
             row["name"] = None
-            row["decoded"] = None
-        try:
-            row["raw"] = entry["_msg"].serialize().hex(" ").upper()
-        except Exception:  # noqa: BLE001
-            row["raw"] = None
-        entry["_view"] = row      # decoded once, entries are immutable
+        row["known"] = key[0] != "?"
         return row
 
     def telegrams(self, limit: int = 500, gateway_id: int | None = None) -> list[dict]:
         with self._lock:
-            entries = [e for e in self._ring if gateway_id is None or e["gw"] == gateway_id]
-        return [self._row(e) for e in entries[-limit:]]
+            entries = [e for e in self._ring if gateway_id is None or e["gw"] == gateway_id][-limit:]
+        return self._rows(entries)
 
     def overview(self) -> dict:
         now = time.time()
         gateways = []
         with self._lock:
-            items = list(self._gateways.values())
-        for s in sorted(items, key=lambda s: s.gateway.dev_id):
-            gw = s.gateway
-            try:
-                connected = bool(gw._bus is not None and gw._bus.is_active())
-            except Exception:  # noqa: BLE001
-                connected = False
-            gateways.append({
-                "id": gw.dev_id,
-                "name": _gateway_label(gw),
-                "full_name": gw.dev_name,
-                "type": gw.dev_type.value,
-                "type_label": _type_label(gw.dev_type.value),
-                "protocol": gw.native_protocol,
-                "base_id": b2s(gw.base_id[0]).upper(),
-                "serial_path": gw.serial_path,
-                "connected": connected,
-                "devices": len([d for d in s.devices.values() if d.role == "device"]),
-                "rx_total": s.rx_total,
-                "tx_total": s.tx_total,
-                "rx_per_minute": s.rx_rate.per_minute(now),
-                "tx_per_minute": s.tx_rate.per_minute(now),
-                "last_rx": s.last_rx,
-                "last_tx": s.last_tx,
-                "polls_total": s.polls_total,
-                "polls_per_minute": s.poll_rate.per_minute(now),
-                "last_poll": s.last_poll,
-                "polled_positions": sorted(s.polled_positions),
-                "discovery": sorted(s.discovery.values(), key=lambda d: d["position"]),
-                "unknown_addresses": [
-                    {"address": a, "count": c, "last": t}
-                    for a, (c, t) in sorted(s.unknown_addresses.items(), key=lambda i: -i[1][1])
-                ],
-            })
+            for s in sorted(self._gateways.values(), key=lambda s: s.gateway.dev_id):
+                gw = s.gateway
+                try:
+                    connected = bool(gw._bus is not None and gw._bus.is_active())
+                except Exception:  # noqa: BLE001
+                    connected = False
+                unknown = []
+                for address, (count, last) in sorted(s.unknown_addresses.items(), key=lambda i: -i[1][1]):
+                    if self._resolve(gw.dev_id, address)[0][0] == "?":    # may be known by now (FAM14)
+                        unknown.append({"address": address, "count": count, "last": last})
+                fam14 = self._fam14.get(gw.dev_id)
+                gateways.append({
+                    "id": gw.dev_id,
+                    "name": _gateway_label(gw),
+                    "full_name": gw.dev_name,
+                    "type": gw.dev_type.value,
+                    "type_label": _type_label(gw.dev_type.value),
+                    "protocol": gw.native_protocol,
+                    "base_id": b2s(gw.base_id[0]).upper(),
+                    "serial_path": gw.serial_path,
+                    "connected": connected,
+                    "devices": len([d for d in s.devices.values() if d.role == "device"]),
+                    "rx_total": s.rx_total,
+                    "tx_total": s.tx_total,
+                    "rx_per_minute": s.rx_rate.per_minute(now),
+                    "tx_per_minute": s.tx_rate.per_minute(now),
+                    "last_rx": s.last_rx,
+                    "last_tx": s.last_tx,
+                    "polls_total": s.polls_total,
+                    "polls_per_minute": s.poll_rate.per_minute(now),
+                    "last_poll": s.last_poll,
+                    "polled_positions": sorted(s.polled_positions),
+                    "discovery": sorted(s.discovery.values(), key=lambda d: d["position"]),
+                    "bus_seen": len(s.bus_seen),
+                    "fam14_base_id": _int_addr(fam14["base"]) if fam14 else None,
+                    "fam14_radio_gw": self._gw_name(fam14["radio_gw"]) if fam14 else None,
+                    "unknown_addresses": unknown,
+                })
         return {"now": now, "started": self.started, "ring_size": RING_SIZE, "gateways": gateways}
+
+    def reception(self) -> dict:
+        """Per device: how many of its events each gateway received."""
+        now = time.time()
+        devices = []
+        with self._lock:
+            gateways = [{"id": s.gateway.dev_id, "name": _gateway_label(s.gateway), "is_bus": s.is_bus}
+                        for s in sorted(self._gateways.values(), key=lambda s: s.gateway.dev_id)]
+            for key, rec in self._reception.items():
+                gw_id, address = key
+                stats = self._gateways.get(gw_id)
+                info = stats.devices.get(address) if stats else None
+                devices.append({
+                    "key": f"{gw_id}:{address}",
+                    "name": info.name if info else None,
+                    "role": info.role if info else None,
+                    "platform": info.platform if info else None,
+                    "address": address,
+                    "configured_gw": gw_id,
+                    "configured_gw_name": self._gw_name(gw_id),
+                    "events": rec.events,
+                    "per_gw": {str(g): n for g, n in rec.per_gw.items()},
+                    "delay_ms": {str(g): round(d[0] / d[1] * 1000) for g, d in rec.delay.items() if d[1]},
+                    "addresses": sorted({f"{self._gw_name(g)}: {a}" for g, a in rec.addresses}),
+                    "last": rec.last,
+                })
+        devices.sort(key=lambda d: ((d["name"] or "~").lower(), d["address"]))
+        return {"now": now, "started": self.started, "gateways": gateways, "devices": devices}
+
+    def bus(self) -> dict:
+        """Bus actuators (00-00-00-nn) seen by their status telegrams vs. configuration."""
+        now = time.time()
+        result = []
+        with self._lock:
+            for s in sorted(self._gateways.values(), key=lambda s: s.gateway.dev_id):
+                if not s.is_bus:
+                    continue
+                configured: dict[int, list[str]] = {}
+                for address, info in s.devices.items():
+                    value = _addr_int(address)
+                    if info.role == "device" and 0 < value < 0x100:
+                        configured.setdefault(value, []).append(info.name)
+                positions = sorted(set(configured) | set(s.bus_seen))
+                fam14 = self._fam14.get(s.gateway.dev_id)
+                result.append({
+                    "id": s.gateway.dev_id,
+                    "name": _gateway_label(s.gateway),
+                    "polls_total": s.polls_total,
+                    "fam14_base_id": _int_addr(fam14["base"]) if fam14 else None,
+                    "positions": [{
+                        "position": p,
+                        "address": _int_addr(p),
+                        "names": configured.get(p, []),
+                        "configured": p in configured,
+                        "seen": p in s.bus_seen,
+                        "count": s.bus_seen[p][0] if p in s.bus_seen else 0,
+                        "last": s.bus_seen[p][1] if p in s.bus_seen else None,
+                        "radio_id": _int_addr(fam14["base"] + p) if fam14 and p < 0x80 else None,
+                    } for p in positions],
+                })
+        return {"now": now, "started": self.started, "gateways": result}
 
     def clear(self) -> None:
         with self._lock:
             self._ring.clear()
+            self._events.clear()
+            self._reception.clear()
             for s in self._gateways.values():
                 s.unknown_addresses.clear()
 
@@ -480,10 +753,8 @@ async def async_setup_monitor(hass: HomeAssistant) -> TelegramMonitor:
     monitor = TelegramMonitor(hass)
     hass.data.setdefault(DATA_ELTAKO, {})[DATA_MONITOR] = monitor
 
-    websocket_api.async_register_command(hass, ws_overview)
-    websocket_api.async_register_command(hass, ws_telegrams)
-    websocket_api.async_register_command(hass, ws_subscribe)
-    websocket_api.async_register_command(hass, ws_clear)
+    for command in (ws_overview, ws_telegrams, ws_subscribe, ws_clear, ws_reception, ws_bus):
+        websocket_api.async_register_command(hass, command)
 
     try:
         await _async_register_panel(hass)
@@ -539,6 +810,22 @@ def ws_overview(hass: HomeAssistant, connection, msg) -> None:
 def ws_telegrams(hass: HomeAssistant, connection, msg) -> None:
     if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
         connection.send_result(msg["id"], monitor.telegrams(msg["limit"], msg.get("gateway")))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): WS_RECEPTION})
+@callback
+def ws_reception(hass: HomeAssistant, connection, msg) -> None:
+    if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], monitor.reception())
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): WS_BUS})
+@callback
+def ws_bus(hass: HomeAssistant, connection, msg) -> None:
+    if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], monitor.bus())
 
 
 @websocket_api.require_admin
