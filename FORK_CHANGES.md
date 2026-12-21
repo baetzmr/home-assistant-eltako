@@ -97,6 +97,10 @@ eltako:
 - **Tab „Empfang“:** pro Gerät, welcher Anteil seiner Telegramme an welchem Gateway ankommt.
 - **Tab „Bus“:** Aktoren am 14er-Bus, erkannt an ihren Statusmeldungen, abgeglichen mit der
   Konfiguration. Funktioniert auch ohne FAM14-Polls, der Bus wird nie gesperrt.
+- **Ab beta.3 – Repeater:** Der Wiederholungszähler im Status-Byte zeigt pro Gerät und Gateway,
+  was direkt und was nur über einen Repeater ankommt („Repeater nötig“ / „zusätzlich“ /
+  „nicht beteiligt“), dazu die Signalstärke in dBm (USB300). Eigene, zurückgehörte Telegramme
+  sind als Echo gekennzeichnet. Die FAM14-Funk-ID wird gespeichert.
 
 Technik: `monitor.py` hält die letzten 1000 Telegramme im Speicher (nichts in der Datenbank).
 Im Bus-Thread wird nur unter einem Lock gezählt und angehängt, ohne I/O und ohne Dekodierung.

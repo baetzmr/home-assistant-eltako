@@ -14,7 +14,12 @@ send and shows it in a panel in the Home Assistant sidebar:
   (same telegram on the bus and by radio within a few 100 ms),
 * reception per device: which gateway received how many of its events,
 * bus actuators seen by their status telegrams (00-00-00-nn) compared with
-  the configuration; FAM14 polls are counted if a gateway passes them on.
+  the configuration; FAM14 polls are counted if a gateway passes them on,
+* repeaters: the repeater counter in the status byte of radio telegrams and
+  the signal strength (dBm, ESP3 gateways) show per device and gateway what
+  arrives directly and what only via a repeater. A repeated copy of a
+  telegram the same gateway already received is counted, not a new event,
+* the learned FAM14 radio base id is stored and known again after a restart.
 
 Thread model: ``record_*`` is called from the reader threads of the bus
 library (RS485 / ESP3) and from the HA event loop. It only takes a lock,
@@ -40,6 +45,7 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.const import CONF_DEVICES, CONF_ID, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.storage import Store
 
 from eltakobus.eep import EEP
 from eltakobus.message import EltakoDiscoveryReply, EltakoPoll
@@ -67,6 +73,10 @@ EVENT_WINDOW = 1.0          # same telegram on another gateway within 1 s = same
 FAM14_WINDOW = 0.5          # bus status <-> FAM14 radio repeat
 FAM14_VOTES = 2             # consistent observations before a FAM14 base id is used
 RECENT_EVENTS = 128
+
+STORAGE_KEY = "eltako_monitor"
+STORAGE_VERSION = 1
+STORAGE_SAVE_DELAY = 5
 
 WS_OVERVIEW = "eltako/monitor/overview"
 WS_TELEGRAMS = "eltako/monitor/telegrams"
@@ -120,6 +130,19 @@ def _hex(value: Any) -> str | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return f"{value:02X}"
     return None
+
+
+def _repeat_count(message: Any) -> int | None:
+    """Repeater counter of a radio telegram (lower nibble of the status byte)."""
+    status = getattr(message, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status & 0x0F
+    return None
+
+
+def _dbm(message: Any) -> int | None:
+    value = getattr(message, "dBm", None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _jsonable(value: Any) -> Any:
@@ -232,7 +255,33 @@ class _Event:
     first_addr: str | None
     first_is_bus: bool
     sent: bool
-    gws: dict[int, float] = field(default_factory=dict)
+    gws: dict[int, float] = field(default_factory=dict)   # gateways that RECEIVED it (not the sender)
+    rc: dict[int, int] = field(default_factory=dict)      # gw -> repeater counter of its first copy
+    repeated_only: bool = False                            # every gateway got it only via repeater
+
+
+@dataclass
+class _Signal:
+    """dBm statistics of one gateway for one device."""
+    n: int = 0
+    total: int = 0
+    min: int = 0
+    max: int = 0
+    last: int | None = None
+
+    def add(self, dbm: int) -> None:
+        if self.n == 0:
+            self.min = self.max = dbm
+        self.n += 1
+        self.total += dbm
+        self.min = min(self.min, dbm)
+        self.max = max(self.max, dbm)
+        self.last = dbm
+
+    def view(self) -> dict | None:
+        if not self.n:
+            return None
+        return {"avg": round(self.total / self.n), "min": self.min, "max": self.max, "last": self.last, "n": self.n}
 
 
 @dataclass
@@ -242,6 +291,12 @@ class _Reception:
     delay: dict[int, list] = field(default_factory=dict)     # gw -> [sum_s, n]
     last: float = 0.0
     addresses: set = field(default_factory=set)
+    direct: dict[int, int] = field(default_factory=dict)     # gw -> first copies with counter 0
+    repeated: dict[int, int] = field(default_factory=dict)   # gw -> first copies with counter > 0
+    copies: dict[int, int] = field(default_factory=dict)     # gw -> additional repeated copies
+    repeated_only: int = 0                                   # events no gateway received directly
+    signal: dict[tuple, _Signal] = field(default_factory=dict)   # (gw, "direct"|"repeated") -> dBm
+    echo: bool = False                                       # own telegram heard back
 
 
 # ----------------------------------------------------------------------------
@@ -269,6 +324,7 @@ class TelegramMonitor:
         # FAM14 radio base ids: bus gateway id -> {"base": int, "radio_gw": int, "since": ts}
         self._fam14: dict[int, dict] = {}
         self._fam14_votes: dict[tuple, int] = {}
+        self._store: Store | None = None
         self.started = time.time()
 
     # -- gateways -------------------------------------------------------------
@@ -419,8 +475,13 @@ class TelegramMonitor:
                     "event": None,
                     "dup_of": None,
                     "delay_ms": None,
+                    "repeat": None,
+                    "dbm": _dbm(message),
+                    "copy_of": None,
                     "_msg": message,
                 }
+                if direction == "rx" and address is not None and not (stats.is_bus and bytes(raw_address[:3]) == BUS_PREFIX):
+                    entry["repeat"] = _repeat_count(message)
                 if address is not None:
                     if direction == "rx" and stats.is_bus and bytes(raw_address[:3]) == BUS_PREFIX:
                         seen = stats.bus_seen.setdefault(raw_address[3], [0, now, entry["type"]])
@@ -447,45 +508,103 @@ class TelegramMonitor:
         gw_id = entry["gw"]
         address = entry["address"]
         payload = (entry["org"], entry["data"])
+        rx = entry["dir"] == "rx"
         key, info, _via = self._resolve(gw_id, address)
 
-        if entry["dir"] == "rx" and info is None:
+        if rx and info is None:
             seen = stats.unknown_addresses.setdefault(address, [0, now])
             seen[0] += 1
             seen[1] = now
 
+        # A repeated copy of a telegram this gateway already received (once
+        # directly, once via a repeater): not a new event.
+        if rx:
+            copy = self._match_copy(now, gw_id, key, payload, entry["repeat"])
+            if copy is not None:
+                entry["event"] = copy.id
+                entry["copy_of"] = copy.first_seq
+                entry["delay_ms"] = round((now - copy.ts) * 1000)
+                if key[0] != "?":
+                    rec = self._reception.setdefault(key, _Reception())
+                    rec.copies[gw_id] = rec.copies.get(gw_id, 0) + 1
+                    if entry["dbm"] is not None:
+                        rec.signal.setdefault((gw_id, "repeated"), _Signal()).add(entry["dbm"])
+                return
+
         event = self._match_event(now, gw_id, key, payload)
-        if event is None and entry["dir"] == "rx" and self._learn_fam14(now, gw_id, stats.is_bus, address, payload):
+        if event is None and rx and self._learn_fam14(now, gw_id, stats.is_bus, address, payload):
             key, info, _via = self._resolve(gw_id, address)
             event = self._match_event(now, gw_id, key, payload)
 
+        rc = entry["repeat"]
         if event is None:
             self._event_seq += 1
             event = _Event(id=self._event_seq, ts=now, key=key, payload=payload, first_seq=entry["seq"],
                            first_gw=gw_id, first_addr=address, first_is_bus=stats.is_bus,
-                           sent=entry["dir"] == "tx", gws={gw_id: now})
+                           sent=not rx, gws={gw_id: now} if rx else {}, rc={gw_id: rc} if rx else {},
+                           repeated_only=rx and rc is not None and rc > 0)
             self._events.append(event)
             entry["event"] = event.id
-            if not event.sent and key[0] != "?":
+            if rx and key[0] != "?":
                 rec = self._reception.setdefault(key, _Reception())
                 rec.events += 1
                 rec.per_gw[gw_id] = rec.per_gw.get(gw_id, 0) + 1
                 rec.last = now
                 rec.addresses.add((gw_id, address))
+                rec.echo = rec.echo or (info is not None and info.role == "sender")
+                self._count_first(rec, gw_id, rc, entry["dbm"])
+                if event.repeated_only:
+                    rec.repeated_only += 1
             return
 
+        first_echo = event.sent and not event.gws     # own telegram, first time heard back
         event.gws[gw_id] = now
+        event.rc[gw_id] = rc
         entry["event"] = event.id
         entry["dup_of"] = event.first_seq
         entry["delay_ms"] = round((now - event.ts) * 1000)
-        if not event.sent and key[0] != "?":
+        if rx and key[0] != "?":
             rec = self._reception.setdefault(key, _Reception())
+            repeated = rc is not None and rc > 0
+            if first_echo:
+                rec.events += 1
+                rec.echo = True
+                event.repeated_only = repeated
+                if repeated:
+                    rec.repeated_only += 1
+            elif event.repeated_only and not repeated:
+                event.repeated_only = False
+                rec.repeated_only -= 1
             rec.per_gw[gw_id] = rec.per_gw.get(gw_id, 0) + 1
             delay = rec.delay.setdefault(gw_id, [0.0, 0])
             delay[0] += now - event.ts
             delay[1] += 1
             rec.last = now
             rec.addresses.add((gw_id, address))
+            self._count_first(rec, gw_id, rc, entry["dbm"])
+
+    @staticmethod
+    def _count_first(rec: _Reception, gw_id: int, rc: int | None, dbm: int | None) -> None:
+        """First copy of an event at a gateway: direct or via repeater, signal."""
+        if rc is None:          # bus telegram, no radio
+            return
+        kind = "direct" if rc == 0 else "repeated"
+        target = rec.direct if rc == 0 else rec.repeated
+        target[gw_id] = target.get(gw_id, 0) + 1
+        if dbm is not None:
+            rec.signal.setdefault((gw_id, kind), _Signal()).add(dbm)
+
+    def _match_copy(self, now: float, gw_id: int, key: tuple, payload: tuple, rc: int | None) -> _Event | None:
+        """Event this gateway already received, of which this is a repeated copy."""
+        if rc is None or rc == 0 or (key[0] == "?" and key[1] is None):
+            return None
+        for event in reversed(self._events):
+            if now - event.ts > EVENT_WINDOW:
+                break
+            if (gw_id in event.gws and event.key == key and event.payload == payload
+                    and (event.rc.get(gw_id) or 0) < rc):
+                return event
+        return None
 
     def _match_event(self, now: float, gw_id: int, key: tuple, payload: tuple) -> _Event | None:
         if key[0] == "?" and key[1] is None:
@@ -521,12 +640,84 @@ class TelegramMonitor:
             if base & 0x7F:
                 continue
             vote = (bus_gw, base, radio_gw)
-            self._fam14_votes[vote] = self._fam14_votes.get(vote, 0) + 1
-            if self._fam14_votes[vote] >= FAM14_VOTES and bus_gw not in self._fam14:
-                self._fam14[bus_gw] = {"base": base, "radio_gw": radio_gw, "since": now}
+            votes = self._fam14_votes[vote] = self._fam14_votes.get(vote, 0) + 1
+            known = self._fam14.get(bus_gw)
+            # a stored id is replaced only if a different one is seen consistently
+            if votes >= FAM14_VOTES and (known is None or (known["base"] != base and votes >= 2 * FAM14_VOTES)):
+                self._fam14[bus_gw] = {"base": base, "radio_gw": radio_gw, "since": now, "stored": False}
                 LOGGER.info("[Monitor] FAM14 radio base id of gateway %s learned: %s", bus_gw, _int_addr(base))
+                self._merge_learned(bus_gw, base, radio_gw)
+                self._schedule_save()
                 return True
         return False
+
+    def _merge_learned(self, bus_gw: int, base: int, radio_gw: int) -> None:
+        """Count the radio repeats seen before the FAM14 id was known (caller holds the lock)."""
+        for ev in list(self._events):
+            if ev.sent or ev.first_gw != radio_gw or ev.key[0] != "?" or ev.first_addr is None:
+                continue
+            offset = _addr_int(ev.first_addr) - base
+            if not 0 < offset < 0x80:
+                continue
+            bus_key = (bus_gw, _int_addr(offset))
+            target = next((e for e in self._events if e is not ev and not e.sent and e.key == bus_key
+                           and e.payload == ev.payload and radio_gw not in e.gws
+                           and abs(e.ts - ev.ts) <= FAM14_WINDOW), None)
+            if target is None:
+                ev.key = bus_key            # later copies of other gateways can still join it
+                continue
+            target.gws[radio_gw] = ev.ts
+            target.rc[radio_gw] = ev.rc.get(radio_gw)
+            rec = self._reception.get(bus_key)
+            if rec is not None:
+                rec.per_gw[radio_gw] = rec.per_gw.get(radio_gw, 0) + 1
+                delay = rec.delay.setdefault(radio_gw, [0.0, 0])
+                delay[0] += abs(ev.ts - target.ts)
+                delay[1] += 1
+                rec.addresses.add((radio_gw, ev.first_addr))
+                entry = next((e for e in self._ring if e["seq"] == ev.first_seq), None)
+                self._count_first(rec, radio_gw, ev.rc.get(radio_gw), entry["dbm"] if entry else None)
+            self._events.remove(ev)
+            if ev.ts >= target.ts:
+                for entry in reversed(self._ring):
+                    if entry["seq"] == ev.first_seq:
+                        entry["event"] = target.id
+                        entry["dup_of"] = target.first_seq
+                        entry["delay_ms"] = round((ev.ts - target.ts) * 1000)
+                        entry.pop("_view", None)
+                        break
+
+    # -- persistence -----------------------------------------------------------
+
+    def load(self, data: dict | None) -> None:
+        """Restore the learned FAM14 radio ids."""
+        try:
+            for bus_gw, item in ((data or {}).get("fam14") or {}).items():
+                self._fam14[int(bus_gw)] = {"base": _addr_int(item["base"]), "radio_gw": int(item["radio_gw"]),
+                                            "since": None, "stored": True}
+        except Exception:  # noqa: BLE001 - a broken file must not stop the integration
+            LOGGER.warning("[Monitor] Stored data could not be read.", exc_info=True)
+
+    def _data_to_save(self) -> dict:
+        with self._lock:
+            return {"fam14": {str(gw): {"base": _int_addr(v["base"]), "radio_gw": v["radio_gw"]}
+                              for gw, v in self._fam14.items()}}
+
+    def _schedule_save(self) -> None:
+        """Called with the lock held, possibly from a bus thread."""
+        if self._store is None:
+            return
+        loop = self.hass.loop
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(self._save_in_loop)
+        except RuntimeError:
+            pass
+
+    @callback
+    def _save_in_loop(self) -> None:
+        if self._store is not None:
+            self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
 
     # -- push to subscribers ---------------------------------------------------
 
@@ -603,6 +794,7 @@ class TelegramMonitor:
         else:
             row["name"] = None
         row["known"] = key[0] != "?"
+        row["echo"] = bool(info and info.role == "sender" and entry["dir"] == "rx")
         return row
 
     def telegrams(self, limit: int = 500, gateway_id: int | None = None) -> list[dict]:
@@ -650,6 +842,7 @@ class TelegramMonitor:
                     "bus_seen": len(s.bus_seen),
                     "fam14_base_id": _int_addr(fam14["base"]) if fam14 else None,
                     "fam14_radio_gw": self._gw_name(fam14["radio_gw"]) if fam14 else None,
+                    "fam14_stored": bool(fam14 and fam14.get("stored")),
                     "unknown_addresses": unknown,
                 })
         return {"now": now, "started": self.started, "ring_size": RING_SIZE, "gateways": gateways}
@@ -678,9 +871,23 @@ class TelegramMonitor:
                     "delay_ms": {str(g): round(d[0] / d[1] * 1000) for g, d in rec.delay.items() if d[1]},
                     "addresses": sorted({f"{self._gw_name(g)}: {a}" for g, a in rec.addresses}),
                     "last": rec.last,
+                    "direct": {str(g): n for g, n in rec.direct.items()},
+                    "repeated": {str(g): n for g, n in rec.repeated.items()},
+                    "copies": {str(g): n for g, n in rec.copies.items()},
+                    "repeated_only": rec.repeated_only,
+                    "radio": bool(rec.direct or rec.repeated),
+                    "echo": rec.echo,
+                    "signal": self._signal_view(rec),
                 })
         devices.sort(key=lambda d: ((d["name"] or "~").lower(), d["address"]))
         return {"now": now, "started": self.started, "gateways": gateways, "devices": devices}
+
+    @staticmethod
+    def _signal_view(rec: _Reception) -> dict:
+        result: dict[str, dict] = {}
+        for (gw_id, kind), sig in rec.signal.items():
+            result.setdefault(str(gw_id), {})[kind] = sig.view()
+        return result
 
     def bus(self) -> dict:
         """Bus actuators (00-00-00-nn) seen by their status telegrams vs. configuration."""
@@ -752,6 +959,12 @@ async def async_setup_monitor(hass: HomeAssistant) -> TelegramMonitor:
         return monitor
     monitor = TelegramMonitor(hass)
     hass.data.setdefault(DATA_ELTAKO, {})[DATA_MONITOR] = monitor
+    try:
+        store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        monitor.load(await store.async_load())
+        monitor._store = store
+    except Exception:  # noqa: BLE001
+        LOGGER.warning("[Monitor] Storage not available.", exc_info=True)
 
     for command in (ws_overview, ws_telegrams, ws_subscribe, ws_clear, ws_reception, ws_bus):
         websocket_api.async_register_command(hass, command)

@@ -45,6 +45,15 @@ function decodedText(dec) {
   return Object.entries(dec).map(([k, v]) => `${k}=${v}`).join(" · ");
 }
 
+function sigClass(dbm) {
+  if (dbm === null || dbm === undefined) return "";
+  if (dbm >= -70) return "sig-good";
+  if (dbm >= -85) return "sig-ok";
+  return "sig-weak";
+}
+
+const dbmText = (dbm) => `${String(dbm).replace("-", "−")} dBm`;
+
 function positionsText(list) {
   // [1,2,3,5,6,9] -> "1–3, 5–6, 9"
   if (!list || !list.length) return "–";
@@ -165,6 +174,17 @@ const STYLE = `
   .pct.none { color: var(--disabled-text-color, #bdbdbd); }
   .delay { font-size: 12px; color: var(--secondary-text-color); text-align: right; white-space: nowrap; }
   .summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  .rline { font-size: 12px; color: var(--secondary-text-color); text-align: right; white-space: nowrap; margin-top: 2px; }
+  .rep { color: var(--warning-color, #ffa600); }
+  .sig-good { color: var(--success-color, #43a047); }
+  .sig-ok { color: var(--secondary-text-color); }
+  .sig-weak { color: var(--error-color, #db4437); }
+  .badge { font-size: 11px; padding: 1px 6px; border-radius: 10px; white-space: nowrap; font-weight: 500;
+           background: var(--secondary-background-color, #f0f0f0); color: var(--secondary-text-color); }
+  .badge.need { background: rgba(var(--rgb-warning-color, 255,166,0), .18); color: var(--warning-color, #ffa600); }
+  .badge.ok { background: rgba(var(--rgb-success-color, 67,160,71), .15); color: var(--success-color, #43a047); }
+  .gw.rep { background: rgba(var(--rgb-warning-color, 255,166,0), .15); color: var(--warning-color, #ffa600); }
+  .gw.send { background: rgba(var(--rgb-info-color, 3,155,229), .15); color: var(--info-color, #039be5); }
   /* bus */
   .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 16px; }
   :host([narrow]) .tiles { padding: 8px; }
@@ -204,7 +224,7 @@ class EltakoMonitorPanel extends HTMLElement {
     this._bus = null;
     this._rows = [];
     this._filter = { gw: "", dir: "", text: "", unknown: false, merge: true };
-    this._recFilter = { text: "", multi: false };
+    this._recFilter = { text: "", kind: "" };
     this._paused = false;
     this._pausedBuffer = [];
     this._expanded = new Set();
@@ -398,7 +418,7 @@ class EltakoMonitorPanel extends HTMLElement {
     if (isBus) {
       const rows = [];
       rows.push(`<span class="k">Aktoren gemeldet</span><span>${fmt(g.bus_seen)}<a class="link" data-goto="bus">Bus-Übersicht ›</a></span>`);
-      if (g.fam14_base_id) rows.push(`<span class="k">FAM14-Funk-ID</span><span><span class="mono">${esc(g.fam14_base_id)}</span> <span class="sub">(erkannt über ${esc(g.fam14_radio_gw)})</span></span>`);
+      if (g.fam14_base_id) rows.push(`<span class="k">FAM14-Funk-ID</span><span><span class="mono">${esc(g.fam14_base_id)}</span> <span class="sub" style="display:inline">(${g.fam14_stored ? "gespeichert" : "erkannt"} über ${esc(g.fam14_radio_gw)})</span></span>`);
       if (g.polls_total > 0) {
         rows.push(`<span class="k">Polls pro Minute</span><span>${fmt(g.polls_per_minute)}</span>`);
         rows.push(`<span class="k">Abgefragte Positionen</span><span>${g.polled_positions.length} <span class="mono">(${esc(positionsText(g.polled_positions))})</span></span>`);
@@ -512,7 +532,8 @@ class EltakoMonitorPanel extends HTMLElement {
     const bySeq = new Map();
     const ordered = this._rows.slice().reverse();   // oldest first: parents before children
     for (const r of ordered) {
-      const parent = f.merge && r.dup_of ? bySeq.get(r.dup_of) : null;
+      const ref = r.dup_of || r.copy_of;
+      const parent = f.merge && ref ? bySeq.get(ref) : null;
       if (parent) { parent.members.push(r); continue; }
       const g = { head: r, members: [r] };
       bySeq.set(r.seq, g);
@@ -543,14 +564,24 @@ class EltakoMonitorPanel extends HTMLElement {
     } else if (!r.address) {
       name = `<span class="sub">${esc(BUS_TYPES[r.type] || r.type)}</span>`;
     }
-    if (r.via === "fam14") name += `<span class="via">über FAM14-Funk · Bus <span class="mono">${esc(r.bus_address)}</span></span>`;
+    if (r.echo) name += `<span class="via">eigenes Telegramm, zurückgehört</span>`;
+    else if (r.via === "fam14") name += `<span class="via">über FAM14-Funk · Bus <span class="mono">${esc(r.bus_address)}</span></span>`;
     else if (r.via === "other" && r.configured_gw_name) name += `<span class="via">konfiguriert an ${esc(r.configured_gw_name)}</span>`;
     return name;
   }
 
   _gwChips(group) {
-    return `<div class="gws">${group.members.map((m, i) =>
-      `<span class="gw" title="${esc(m.address || "")}">${esc(m.gw_name)}${i && m.delay_ms !== null ? ` <span class="ms">+${esc(m.delay_ms)} ms</span>` : ""}</span>`).join("")}</div>`;
+    return `<div class="gws">${group.members.map((m, i) => {
+      const rep = m.repeat > 0;
+      const cls = m.dir === "tx" ? "send" : (rep ? "rep" : "");
+      const label = m.dir === "tx" ? `${m.gw_name} ↑` : m.gw_name;
+      const extra = [
+        rep ? "Repeater" : "",
+        i && m.delay_ms !== null ? `+${m.delay_ms} ms` : "",
+      ].filter(Boolean).join(" · ");
+      const title = [m.address, m.dbm !== null && m.dbm !== undefined ? dbmText(m.dbm) : "", rep ? `${m.repeat}× wiederholt` : ""].filter(Boolean).join(" · ");
+      return `<span class="gw ${cls}" title="${esc(title)}">${esc(label)}${extra ? ` <span class="ms">${esc(extra)}</span>` : ""}</span>`;
+    }).join("")}</div>`;
   }
 
   _renderTable() {
@@ -584,7 +615,7 @@ class EltakoMonitorPanel extends HTMLElement {
       if (!open) return main;
       const members = g.members.map((m) => `
         <span class="k">${esc(m.gw_name)}</span>
-        <span>${clock(m.ts)}${m.delay_ms !== null ? ` (+${esc(m.delay_ms)} ms)` : ""} · <span class="mono">${esc(m.address || "–")}</span> · ${esc(m.type)} · Status ${esc(m.status || "–")}<br>
+        <span>${m.dir === "tx" ? "gesendet " : ""}${clock(m.ts)}${m.delay_ms !== null ? ` (+${esc(m.delay_ms)} ms)` : ""} · <span class="mono">${esc(m.address || "–")}</span> · ${esc(m.type)} · Status ${esc(m.status || "–")}${m.repeat !== null && m.repeat !== undefined ? ` · ${m.repeat ? `${esc(m.repeat)}× über Repeater` : "direkt"}` : ""}${m.dbm !== null && m.dbm !== undefined ? ` · <span class="${sigClass(m.dbm)}">${esc(dbmText(m.dbm))}</span>` : ""}<br>
               <span class="mono sub">${esc(m.raw || "–")}</span></span>`).join("");
       return main + `
         <tr class="detail"><td colspan="${cols}">
@@ -619,21 +650,28 @@ class EltakoMonitorPanel extends HTMLElement {
     if (!c) return;
     const f = this._recFilter;
     c.innerHTML = `
-      <p class="intro">Wie viele Telegramme jedes Geräts an welchem Gateway angekommen sind. Ein Telegramm, das mehrere Gateways
-        empfangen, zählt einmal als Ereignis. Der Versatz zeigt, wie viel später es beim zweiten Gateway ankam.
+      <p class="intro">Wie viele Telegramme jedes Geräts an welchem Gateway angekommen sind, direkt oder über einen Repeater,
+        und mit welcher Signalstärke (nur Funk-Gateways wie der USB300 messen sie). Ein Telegramm, das mehrere Gateways
+        empfangen, zählt einmal. „Repeater nötig“ heißt: Kein Gateway hat das Telegramm direkt empfangen.
         Gezählt wird seit dem Start von Home Assistant.</p>
       <div class="summary" id="rec-summary"></div>
       <div class="filters">
         <input type="search" id="r-text" placeholder="Gerät oder Adresse …" value="${esc(f.text)}">
-        <label><input type="checkbox" id="r-multi" ${f.multi ? "checked" : ""}> nur Geräte, die mehrere Gateways erreichen</label>
+        <select id="r-kind" aria-label="Auswahl">
+          <option value="" ${!f.kind ? "selected" : ""}>Alle Geräte</option>
+          <option value="radio" ${f.kind === "radio" ? "selected" : ""}>Nur Funkgeräte</option>
+          <option value="repeater" ${f.kind === "repeater" ? "selected" : ""}>Mit Repeater-Empfang</option>
+          <option value="need" ${f.kind === "need" ? "selected" : ""}>Repeater nötig</option>
+          <option value="multi" ${f.kind === "multi" ? "selected" : ""}>Mehrere Gateways</option>
+        </select>
       </div>
       <div class="card"><div class="table-wrap" id="rec-table"><div class="empty">Lade …</div></div></div>`;
     const upd = () => {
-      this._recFilter = { text: c.querySelector("#r-text").value, multi: c.querySelector("#r-multi").checked };
+      this._recFilter = { text: c.querySelector("#r-text").value, kind: c.querySelector("#r-kind").value };
       this._renderReceptionTable();
     };
     c.querySelector("#r-text").addEventListener("input", upd);
-    c.querySelector("#r-multi").addEventListener("change", upd);
+    c.querySelector("#r-kind").addEventListener("change", upd);
     this._renderReceptionTable();
   }
 
@@ -646,36 +684,66 @@ class EltakoMonitorPanel extends HTMLElement {
     const now = Date.now() / 1000;
     const gws = d.gateways;
     const reached = (dev) => gws.filter((g) => (dev.per_gw[g.id] || 0) > 0).length;
-    const both = d.devices.filter((dev) => reached(dev) > 1).length;
+    const usesRep = (dev) => Object.values(dev.repeated || {}).some((n) => n > 0) || Object.values(dev.copies || {}).some((n) => n > 0);
+    const radio = d.devices.filter((dev) => dev.radio && !dev.echo);
     if (sum) {
       sum.innerHTML = `
-        <span class="chip neutral">${fmt(d.devices.length)} Geräte mit Telegrammen</span>
-        ${gws.length > 1 ? `<span class="chip">${fmt(both)} erreichen mehrere Gateways</span>` : ""}
-        ${gws.map((g) => `<span class="chip neutral">${esc(g.name)}: ${fmt(d.devices.filter((dev) => reached(dev) === 1 && dev.per_gw[g.id]).length)} nur hier</span>`).join("")}`;
+        <span class="chip neutral">${fmt(d.devices.length)} Geräte</span>
+        <span class="chip neutral">${fmt(radio.length)} Funkgeräte</span>
+        ${gws.length > 1 ? `<span class="chip">${fmt(d.devices.filter((dev) => reached(dev) > 1).length)} an mehreren Gateways</span>` : ""}
+        <span class="chip ${radio.some((dev) => dev.repeated_only) ? "warn" : "neutral"}">${fmt(radio.filter((dev) => dev.repeated_only > 0).length)} brauchen den Repeater</span>
+        <span class="chip neutral">${fmt(radio.filter((dev) => usesRep(dev) && !dev.repeated_only).length)} zusätzlich über Repeater</span>`;
     }
     const t = this._recFilter.text.trim().toLowerCase();
+    const k = this._recFilter.kind;
     const list = d.devices.filter((dev) =>
-      (!this._recFilter.multi || reached(dev) > 1) &&
-      (!t || [dev.name, dev.address, dev.configured_gw_name, ...(dev.addresses || [])].some((v) => v && String(v).toLowerCase().includes(t))));
+      (!k || (k === "radio" && dev.radio) || (k === "repeater" && usesRep(dev)) || (k === "need" && dev.repeated_only > 0) || (k === "multi" && reached(dev) > 1)) &&
+      (!t || [dev.name, dev.address, dev.configured_gw_name, ...(dev.addresses || [])].some((v) => v && String(v).toLowerCase().includes(t))))
+      .sort((a, b) => (a.echo - b.echo) || ((a.name || "~").localeCompare(b.name || "~")));
     if (!list.length) { wrap.innerHTML = `<div class="empty">${d.devices.length ? "Keine Geräte für diesen Filter." : "Noch keine Telegramme von konfigurierten Geräten."}</div>`; return; }
+
     const cell = (dev, g) => {
       const n = dev.per_gw[g.id] || 0;
       if (!n) return `<td><div class="pct none"><span class="n">–</span></div></td>`;
       const p = Math.round((n / dev.events) * 100);
       const warn = reached(dev) > 1 && p < 95;
-      const delay = dev.delay_ms[g.id] !== undefined ? `<div class="delay">Ø +${esc(dev.delay_ms[g.id])} ms</div>` : "";
+      const lines = [];
+      const dir = (dev.direct || {})[g.id] || 0, rep = (dev.repeated || {})[g.id] || 0, cop = (dev.copies || {})[g.id] || 0;
+      const sig = (dev.signal || {})[g.id] || {};
+      if (dir + rep > 0) {
+        const parts = [];
+        if (rep) parts.push(`<span class="rep">${Math.round(rep / (dir + rep) * 100)} % nur über Repeater</span>`);
+        else parts.push("direkt");
+        if (sig.direct) parts.push(`<span class="${sigClass(sig.direct.avg)}" title="min ${esc(sig.direct.min)} / max ${esc(sig.direct.max)} dBm">Ø ${esc(dbmText(sig.direct.avg))}</span>`);
+        lines.push(parts.join(" · "));
+        if (cop || sig.repeated) {
+          const rp = [];
+          if (cop) rp.push(`${fmt(cop)} Kopien über Repeater`);
+          if (sig.repeated) rp.push(`<span class="${sigClass(sig.repeated.avg)}">Ø ${esc(dbmText(sig.repeated.avg))}</span>`);
+          lines.push(rp.join(" · "));
+        }
+      }
+      if (dev.delay_ms[g.id] !== undefined) lines.push(`${dev.echo ? "Echo" : "Ø"} +${esc(dev.delay_ms[g.id])} ms`);
       return `<td><div class="pct"><span class="bar ${warn ? "warn" : ""}"><span style="width:${p}%"></span></span>
-              <span class="n">${p} %</span></div>${delay}</td>`;
+              <span class="n">${p} %</span></div>${lines.map((l) => `<div class="rline">${l}</div>`).join("")}</td>`;
+    };
+    const repCell = (dev) => {
+      if (!dev.radio) return `<span class="sub" title="Bus-Telegramm, kein Funk">Bus</span>`;
+      if (dev.repeated_only > 0) return `<span class="badge need" title="${fmt(dev.repeated_only)} von ${fmt(dev.events)} Telegrammen kamen nur über den Repeater an">nötig · ${Math.round(dev.repeated_only / dev.events * 100)} %</span>`;
+      if (usesRep(dev)) return `<span class="badge ok" title="Kommt auch über den Repeater, aber immer auch direkt an">zusätzlich</span>`;
+      return `<span class="badge">nicht beteiligt</span>`;
     };
     wrap.innerHTML = `
       <table>
-        <thead><tr><th>Gerät</th><th class="num" title="Ereignisse">Ereig.</th>${gws.map((g) => `<th class="num">${esc(g.name)}</th>`).join("")}
+        <thead><tr><th>Gerät</th><th class="num" title="Ereignisse">Ereig.</th><th>Repeater</th>
+          ${gws.map((g) => `<th class="num">${esc(g.name)}</th>`).join("")}
           <th class="hide-narrow">Zuletzt</th></tr></thead>
         <tbody>${list.map((dev) => `
           <tr>
             <td><span class="name" title="${esc(dev.name || dev.address)}">${esc(dev.name || `Bus-Position ${dev.address.slice(-2)}`)}${dev.role === "sender" ? ` <span class="sub" style="display:inline">(Sender)</span>` : ""}</span>
-                <span class="via"><span class="mono">${esc(dev.address)}</span><span class="cfg"> · konfiguriert an ${esc(dev.configured_gw_name)}</span></span></td>
+                <span class="via"><span class="mono">${esc(dev.address)}</span><span class="cfg"> · ${dev.echo ? "eigenes Telegramm, zurückgehört" : `konfiguriert an ${esc(dev.configured_gw_name)}`}</span></span></td>
             <td class="num">${fmt(dev.events)}</td>
+            <td>${repCell(dev)}</td>
             ${gws.map((g) => cell(dev, g)).join("")}
             <td class="hide-narrow nowrap">${ago(dev.last, now)}</td>
           </tr>`).join("")}

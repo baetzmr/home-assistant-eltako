@@ -283,7 +283,11 @@ class TestEvents(unittest.TestCase):
         sent, echo = m.telegrams()
         self.assertEqual(echo["dup_of"], sent["seq"])
         self.assertEqual(echo["name"], "Dachfenster Zu")
-        self.assertEqual(m.reception()["devices"], [])   # sending is not reception
+        self.assertTrue(echo["echo"])
+        dev = m.reception()["devices"][0]                # heard back: an echo, counted once
+        self.assertTrue(dev["echo"])
+        self.assertEqual(dev["events"], 1)
+        self.assertEqual(dev["per_gw"], {"1": 1})
 
     def test_bus_overview(self):
         m, bus, radio = make(both=True)
@@ -319,6 +323,115 @@ class TestEvents(unittest.TestCase):
         self.assertEqual(sum(dev["per_gw"].values()), 4000)
         self.assertGreaterEqual(dev["events"], 2000)
         m.telegrams(limit=mon.RING_SIZE)
+
+
+def radio4bs(addr, data="7500F00F", status=0x00, dbm=None):
+    msg = Regular4BSMessage(A(addr), status, A(data))
+    if dbm is not None:
+        msg.dBm = dbm
+    return msg
+
+
+class TestRepeater(unittest.TestCase):
+    """Repeater counter, copies at the same gateway, signal strength, persistence."""
+
+    def _dev(self, m, address):
+        return next(d for d in m.reception()["devices"] if d["address"] == address)
+
+    def test_repeated_copy_is_not_a_new_event(self):
+        m, bus, radio = make(both=True)
+        m.record_received(radio, radio4bs("05921460", status=0x00, dbm=-62))   # direct
+        m.record_received(radio, radio4bs("05921460", status=0x01, dbm=-80))   # same via repeater
+        m.record_received(bus, radio4bs("05921460", status=0x00))              # FAM14, direct
+        dev = self._dev(m, "05-92-14-60")
+        self.assertEqual(dev["events"], 1)
+        self.assertEqual(dev["direct"], {"2": 1, "1": 1})
+        self.assertEqual(dev["copies"], {"2": 1})
+        self.assertEqual(dev["repeated_only"], 0)
+        self.assertEqual(dev["signal"]["2"]["direct"]["avg"], -62)
+        self.assertEqual(dev["signal"]["2"]["repeated"]["avg"], -80)
+        rows = m.telegrams()
+        self.assertEqual(rows[1]["copy_of"], rows[0]["seq"])
+        self.assertEqual(rows[1]["repeat"], 1)
+        self.assertEqual(rows[0]["dbm"], -62)
+
+    def test_only_via_repeater(self):
+        m, bus, radio = make(both=True)
+        m.record_received(radio, radio4bs("05921460", "7500F00F", status=0x01))
+        m.record_received(bus, radio4bs("05921460", "7500F00F", status=0x01))
+        m.record_received(radio, radio4bs("05921460", "7600F00F", status=0x01))
+        m.record_received(bus, radio4bs("05921460", "7600F00F", status=0x00))   # FAM14 heard it directly
+        dev = self._dev(m, "05-92-14-60")
+        self.assertEqual(dev["events"], 2)
+        self.assertEqual(dev["repeated_only"], 1)
+        self.assertEqual(dev["repeated"], {"2": 2, "1": 1})
+        self.assertEqual(dev["direct"], {"1": 1})
+        self.assertTrue(dev["radio"])
+
+    def test_pressed_twice_is_two_events(self):
+        m, bus, radio = make(both=True)
+        m.record_received(radio, radio4bs("05921460", status=0x00))
+        m.record_received(radio, radio4bs("05921460", status=0x00))   # sent again, not repeated
+        self.assertEqual(self._dev(m, "05-92-14-60")["events"], 2)
+        self.assertEqual(self._dev(m, "05-92-14-60")["copies"], {})
+
+    def test_bus_telegrams_have_no_repeater_counter(self):
+        m, bus, radio = make(both=True)
+        m.record_received(bus, bus_status(0x01))
+        self.assertIsNone(m.telegrams()[0]["repeat"])
+        dev = self._dev(m, "00-00-00-01")
+        self.assertFalse(dev["radio"])
+        self.assertEqual(dev["repeated_only"], 0)
+
+    def test_learning_observations_are_counted(self):
+        m, bus, radio = make(both=True)
+        for data in (b"\x70", b"\x50"):
+            m.record_received(bus, bus_status(0x0C, data))
+            m.record_received(radio, rps("FFA6498C", data))
+        dev = self._dev(m, "00-00-00-0C")
+        self.assertEqual(dev["events"], 2)
+        self.assertEqual(dev["per_gw"], {"1": 2, "2": 2})       # both repeats counted, also the first
+        rows = m.telegrams()
+        self.assertEqual(rows[1]["dup_of"], rows[0]["seq"])     # first radio repeat merged afterwards
+        self.assertIsNone([d for d in m.reception()["devices"] if d["address"] == "FF-A6-49-8C"] or None)
+
+    def test_fam14_id_restored_from_storage(self):
+        m, bus, radio = make(both=True)
+        m.load({"fam14": {"1": {"base": "FF-A6-49-80", "radio_gw": 2}}})
+        m.record_received(bus, bus_status(0x0C))
+        m.record_received(radio, rps("FFA6498C"))
+        self.assertEqual(m.telegrams()[-1]["name"], "Licht Kueche")
+        self.assertEqual(m.telegrams()[-1]["dup_of"], m.telegrams()[0]["seq"])
+        g = m.overview()["gateways"][0]
+        self.assertTrue(g["fam14_stored"])
+        self.assertEqual(m._data_to_save(), {"fam14": {"1": {"base": "FF-A6-49-80", "radio_gw": 2}}})
+        m.load({"fam14": "kaputt"})                              # broken file: ignored
+
+    def test_stored_id_replaced_only_by_consistent_new_one(self):
+        m, bus, radio = make(both=True)
+        m.load({"fam14": {"1": {"base": "FF-11-22-00", "radio_gw": 2}}})
+        for i, data in enumerate((b"\x70", b"\x50", b"\x70", b"\x50")):
+            m.record_received(bus, bus_status(0x0C, data))
+            m.record_received(radio, rps("FFA6498C", data))
+            if i == 1:
+                self.assertEqual(m.overview()["gateways"][0]["fam14_base_id"], "FF-11-22-00")
+        self.assertEqual(m.overview()["gateways"][0]["fam14_base_id"], "FF-A6-49-80")
+
+    def test_own_telegram_heard_back(self):
+        m, bus, radio = make(both=True)
+        m.record_sent(radio, Regular4BSMessage(A("FFB0E92F"), 0x00, A("01000009"), outgoing=True))
+        m.record_received(radio, Regular4BSMessage(A("FFB0E92F"), 0x01, A("01000009")))  # via repeater
+        m.record_received(bus, Regular4BSMessage(A("FFB0E92F"), 0x00, A("01000009")))    # FAM14
+        sent, back, fam = m.telegrams()
+        self.assertTrue(back["echo"])
+        self.assertEqual(back["dup_of"], sent["seq"])
+        self.assertEqual(fam["dup_of"], sent["seq"])
+        dev = self._dev(m, "FF-B0-E9-2F")
+        self.assertTrue(dev["echo"])
+        self.assertEqual(dev["events"], 1)
+        self.assertEqual(dev["repeated"], {"2": 1})
+        self.assertEqual(dev["direct"], {"1": 1})
+        self.assertEqual(dev["repeated_only"], 0)
 
 
 class TestGatewayHook(unittest.TestCase):

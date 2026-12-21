@@ -1,5 +1,19 @@
 # Changes and Feature List
 
+## Version 2.1.0-beta.3
+* Panel, tab "Empfang": repeater analysis. The repeater counter in the status byte of
+  radio telegrams shows per device and gateway what arrives directly and what only via a
+  repeater; "Repeater nötig" = no gateway received the telegram directly. A repeated copy
+  of a telegram the same gateway already received is counted as a copy, not as a new event.
+* Signal strength (dBm, USB300 / ESP3 gateways) per device and gateway, separately for
+  direct and repeated reception.
+* Own telegrams heard back (e.g. via a repeater) are marked as echo of the sent telegram,
+  with the delay after sending.
+* The learned FAM14 radio base id is stored (`.storage/eltako_monitor`) and known right
+  after a restart. A stored id is only replaced by a different one seen consistently.
+* The observations used to learn the FAM14 radio id are counted afterwards (no
+  "50 %" right after the start).
+
 ## Version 2.1.0-beta.2
 * Panel: a device is known if it is configured on *any* gateway. Telegrams of a device
   configured on another gateway show its name and "konfiguriert an Gateway n" instead
