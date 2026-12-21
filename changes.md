@@ -1,5 +1,21 @@
 # Changes and Feature List
 
+## Version 2.1.0-beta.1
+* New, optional admin panel **Eltako** in the sidebar (`general_settings: enable_panel: true`,
+  off by default). Plain web component, no build step, no extra requirements.
+  * Gateways: connection, telegrams per minute, totals, last activity, configured devices.
+  * FAM14 bus (RS485 gateways): poll rate and the bus positions the FAM14 asks
+    (basis for a passive bus scan), discovery replies with position, size and model.
+  * Unknown senders: addresses that send telegrams but are not configured.
+  * Live telegrams of all gateways (both directions) with device name and decoded
+    values, filter by gateway / direction / text / unknown only, pause, details.
+* `monitor.py`: ring buffer of the last 1000 telegrams, counters in 10-s buckets, pushed
+  to the panel at most 4x per second. Recording only takes a lock (no I/O, no decoding)
+  and is isolated in the bus thread: a monitor error can never cost a telegram.
+* Fix: Eltako bus control telegrams with a bus position instead of a 4-byte address
+  (e.g. discovery reply) logged "Fehler bei empfangenem Telegramm" with a traceback.
+  They are no longer dispatched as device telegrams.
+
 ## Version 2.0.0-beta.5
 * Log: the ESP3 log filter also drops "Ignoring ESP3 response conversion error:
   'RadioTelegram' object has no attribute 'return_code'". `eltako14bus` 2.0.9

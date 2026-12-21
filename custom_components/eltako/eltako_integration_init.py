@@ -10,6 +10,7 @@ from .const import *
 from .schema import CONFIG_SCHEMA
 from . import config_helpers
 from .gateway import *
+from . import monitor as eltako_monitor
 
 LOG_PREFIX = "Eltako Integration Setup"
 
@@ -140,6 +141,15 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     LOGGER.debug(f"id: {gateway_id}, device type: {gateway_device_type}, serial path: {gateway_serial_path}, baud rate: {baud_rate}, base id: {gateway_base_id}")
     usb_gateway = EnOceanGateway(general_settings, hass, gateway_id, gateway_device_type, gateway_serial_path, baud_rate, port, gateway_base_id, gateway_name, auto_reconnect, message_delay, config_entry)
 
+    # Optional telegram monitor + admin panel. Never blocks the gateway setup.
+    if general_settings.get(CONF_ENABLE_PANEL, False):
+        try:
+            monitor = await eltako_monitor.async_setup_monitor(hass)
+            monitor.register_gateway(usb_gateway)
+            usb_gateway.monitor = monitor
+        except Exception:  # noqa: BLE001
+            LOGGER.warning(f"[{LOG_PREFIX}] Telegram monitor could not be started.", exc_info=True)
+
     await usb_gateway.async_setup()
     set_gateway_to_hass(hass, usb_gateway)
 
@@ -163,5 +173,8 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
         return False
 
     gateway.unload()
+    if gateway.monitor is not None:
+        gateway.monitor.unregister_gateway(gateway)
+        gateway.monitor = None
     del hass.data[DATA_ELTAKO][gateway.dev_name]
     return True

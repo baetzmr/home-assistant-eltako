@@ -75,6 +75,31 @@ zwischen v1.6.4 und v2.0 geht ohne Migration (siehe `ROLLBACK.md`).
 - Update v1.6.4 → v2.0 und Rollback v2.0 → v1.6.4 mit Paketinstallation durch HA:
   jeweils nach einem Start korrekt.
 
+## v2.1: Telegramm-Monitor (Panel „Eltako“)
+
+Optionales Admin-Panel in der Seitenleiste, standardmäßig aus:
+
+```yaml
+eltako:
+  general_settings:
+    enable_panel: true
+```
+
+- **Gateways:** Verbindung, Telegramme pro Minute, Summen, letzte Aktivität, konfigurierte Geräte.
+- **FAM14-Bus:** Poll-Rate und die Bus-Positionen, die der FAM14 abfragt (Grundlage für einen
+  passiven Busscan), dazu Discovery-Antworten mit Position, Kanalzahl und Modell.
+- **Unbekannte Absender:** Adressen, die Telegramme schicken, aber nicht konfiguriert sind.
+- **Live-Telegramme** beider Gateways in beide Richtungen, mit Gerätename und dekodierten Werten,
+  Filter, Pause und Detailansicht.
+
+Technik: `monitor.py` hält die letzten 1000 Telegramme im Speicher (nichts in der Datenbank).
+Im Bus-Thread wird nur unter einem Lock gezählt und angehängt, ohne I/O und ohne Dekodierung.
+Der Aufruf ist doppelt gekapselt, ein Fehler im Monitor kann kein Telegramm kosten.
+Dekodiert wird erst im Event-Loop, wenn das Panel die Daten anfordert.
+
+Nebenbei behoben: Bus-Steuertelegramme mit Bus-Position statt 4-Byte-Adresse (z. B.
+Discovery-Antwort) erzeugten bisher „Fehler bei empfangenem Telegramm“ mit Traceback.
+
 ## Inhalt
 
 1. [Neue Geräte](#1-neue-geräte)

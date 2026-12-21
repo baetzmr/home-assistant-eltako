@@ -1,0 +1,565 @@
+"""Telegram monitor and admin panel of the Eltako integration.
+
+Optional (``general_settings: enable_panel: true``). Nothing in here is needed
+for the integration to work; it only watches what the gateways receive and
+send and shows it in a panel in the Home Assistant sidebar:
+
+* gateway status: connection, telegrams per minute, last activity,
+* live telegrams of all gateways (ring buffer, newest first), decoded with
+  the EEP of the configured device,
+* FAM14 bus polling: number of polls and the bus positions asked
+  (basis of a passive bus scan).
+
+Thread model: ``record_*`` is called from the reader threads of the bus
+library (RS485 / ESP3) and from the HA event loop. It only takes a lock,
+updates counters and appends to a deque - no I/O, no decoding, nothing that
+can block. Every exception is swallowed: the monitor must never be able to
+disturb the reception of telegrams. Subscribers are notified in the event
+loop, batched, via ``call_soon_threadsafe``.
+"""
+
+from __future__ import annotations
+
+import enum
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+
+import voluptuous as vol
+
+from homeassistant.components import websocket_api
+from homeassistant.core import HomeAssistant, callback
+
+from eltakobus.eep import EEP
+from eltakobus.message import EltakoDiscoveryReply, EltakoPoll
+from eltakobus.util import b2s
+
+from homeassistant.const import CONF_DEVICES, CONF_ID, CONF_NAME
+
+from .const import (CONF_EEP, CONF_GATEWAY, CONF_SENDER, DATA_ELTAKO, ELTAKO_CONFIG, GATEWAY_DEFAULT_NAME,
+                    LOGGER, OLD_GATEWAY_DEFAULT_NAME)
+
+if TYPE_CHECKING:
+    from .gateway import EnOceanGateway
+
+DATA_MONITOR = "monitor"
+
+PANEL_URL_PATH = "eltako-monitor"
+PANEL_COMPONENT = "eltako-monitor-panel"
+PANEL_STATIC_URL = "/eltako_monitor_static"
+PANEL_FILE = "eltako-monitor-panel.js"
+
+RING_SIZE = 1000            # telegrams kept in memory (all gateways)
+RATE_BUCKET_SECONDS = 10    # telegrams per minute = sum of the last 6 buckets
+RATE_BUCKETS = 6
+PUSH_BATCH_SECONDS = 0.25   # subscribers get new telegrams at most 4x per second
+
+WS_OVERVIEW = "eltako/monitor/overview"
+WS_TELEGRAMS = "eltako/monitor/telegrams"
+WS_SUBSCRIBE = "eltako/monitor/subscribe"
+WS_CLEAR = "eltako/monitor/clear"
+
+
+# ----------------------------------------------------------------------------
+# small helpers
+# ----------------------------------------------------------------------------
+
+class _Rate:
+    """Events per minute in 10-s buckets (no per-event timestamps)."""
+
+    def __init__(self):
+        self._buckets: deque[list] = deque(maxlen=RATE_BUCKETS)
+
+    def add(self, now: float) -> None:
+        key = int(now // RATE_BUCKET_SECONDS)
+        if self._buckets and self._buckets[-1][0] == key:
+            self._buckets[-1][1] += 1
+        else:
+            self._buckets.append([key, 1])
+
+    def per_minute(self, now: float) -> int:
+        oldest = int(now // RATE_BUCKET_SECONDS) - RATE_BUCKETS + 1
+        return sum(c for k, c in self._buckets if k >= oldest)
+
+
+def _address_str(address: Any) -> str | None:
+    if isinstance(address, (bytes, bytearray)) and len(address) == 4:
+        return b2s(bytes(address)).upper()
+    return None
+
+
+def _hex(value: Any) -> str | None:
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex(" ").upper()
+    if isinstance(value, int):
+        return f"{value:02X}"
+    return None
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, enum.Enum):
+        return value.name
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex(" ").upper()
+    if isinstance(value, float):
+        return round(value, 2)
+    if isinstance(value, (bool, int, str)) or value is None:
+        return value
+    return str(value)
+
+
+_TYPE_LABELS = {
+    "fgw14usb": "FGW14-USB",
+    "fam14": "FAM14",
+    "fam-usb": "FAM-USB",
+    "fgw14": "FGW14",
+    "enocean-usb300": "USB300",
+    "esp3-gateway": "ESP3",
+    "lan": "LAN",
+    "mgw-lan": "MGW-LAN",
+}
+
+
+def _type_label(dev_type: str) -> str:
+    return _TYPE_LABELS.get(dev_type, dev_type.upper())
+
+
+def _gateway_label(gateway) -> str:
+    """Short name: the configured name, otherwise "Gateway <id>"."""
+    name = str(gateway.dev_name).split(" - ")[0].strip()
+    if not name or name in (GATEWAY_DEFAULT_NAME, OLD_GATEWAY_DEFAULT_NAME):
+        return f"Gateway {gateway.dev_id}"
+    return name
+
+
+def _decode(eep: EEP | None, message) -> dict | None:
+    """Decoded fields of a telegram, or None. Runs in the event loop only."""
+    if eep is None:
+        return None
+    try:
+        decoded = eep.decode_message(message)
+    except Exception:  # noqa: BLE001 - wrong EEP, teach-in, other ORG ...
+        return None
+    fields: dict[str, Any] = {}
+    _flatten(decoded, "", fields, depth=0)
+    return fields or None
+
+
+def _flatten(obj: Any, prefix: str, out: dict, depth: int) -> None:
+    """Public attributes of a decoded EEP object; nested objects as a.b."""
+    try:
+        items = vars(obj).items()
+    except TypeError:
+        return
+    for key, value in items:
+        key = key.lstrip("_")
+        if not key or callable(value) or value is None:
+            continue
+        name = f"{prefix}{key}"
+        if depth < 2 and hasattr(value, "__dict__") and not isinstance(value, enum.Enum):
+            _flatten(value, f"{name}.", out, depth + 1)
+        else:
+            out[name] = _jsonable(value)
+
+
+@dataclass
+class _DeviceInfo:
+    name: str
+    platform: str
+    eep_name: str | None
+    role: str = "device"            # "device" or "sender"
+    eep: EEP | None = None
+
+
+@dataclass
+class _GatewayStats:
+    gateway: "EnOceanGateway"
+    devices: dict[str, _DeviceInfo] = field(default_factory=dict)
+    rx_total: int = 0
+    tx_total: int = 0
+    rx_rate: _Rate = field(default_factory=_Rate)
+    tx_rate: _Rate = field(default_factory=_Rate)
+    last_rx: float | None = None
+    last_tx: float | None = None
+    polls_total: int = 0
+    poll_rate: _Rate = field(default_factory=_Rate)
+    last_poll: float | None = None
+    polled_positions: dict[int, float] = field(default_factory=dict)
+    discovery: dict[int, dict] = field(default_factory=dict)
+    unknown_addresses: dict[str, list] = field(default_factory=dict)   # addr -> [count, last]
+
+
+# ----------------------------------------------------------------------------
+# monitor
+# ----------------------------------------------------------------------------
+
+class TelegramMonitor:
+    """Collects telegrams of all gateways. One instance per HA instance."""
+
+    def __init__(self, hass: HomeAssistant):
+        self.hass = hass
+        self._lock = threading.Lock()
+        self._ring: deque[dict] = deque(maxlen=RING_SIZE)
+        self._seq = 0
+        self._gateways: dict[int, _GatewayStats] = {}
+        # statistics of unloaded gateways, restored when the entry is set up
+        # again (reload of the integration keeps counters and history)
+        self._retired: dict[int, _GatewayStats] = {}
+        self._subscribers: dict[Any, Callable[[list[dict]], None]] = {}
+        self._pending: list[dict] = []
+        self._flush_scheduled = False
+        self.started = time.time()
+
+    # -- gateways -------------------------------------------------------------
+
+    def register_gateway(self, gateway: "EnOceanGateway") -> None:
+        devices = self._device_map(gateway)
+        with self._lock:
+            stats = self._gateways.get(gateway.dev_id) or self._retired.pop(gateway.dev_id, None)
+            if stats is None:
+                stats = _GatewayStats(gateway=gateway, devices=devices)
+            else:   # reload of the config entry: keep the counters
+                stats.gateway = gateway
+                stats.devices = devices
+            self._gateways[gateway.dev_id] = stats
+
+    def unregister_gateway(self, gateway: "EnOceanGateway") -> None:
+        with self._lock:
+            stats = self._gateways.get(gateway.dev_id)
+            if stats is not None and stats.gateway is gateway:
+                self._retired[gateway.dev_id] = self._gateways.pop(gateway.dev_id)
+
+    def _device_map(self, gateway: "EnOceanGateway") -> dict[str, _DeviceInfo]:
+        """address -> device info from the yaml configuration of this gateway."""
+        result: dict[str, _DeviceInfo] = {}
+        try:
+            config = self.hass.data[DATA_ELTAKO][ELTAKO_CONFIG]
+            gw_conf = next((g for g in config.get(CONF_GATEWAY, []) if g.get(CONF_ID) == gateway.dev_id), None)
+            devices = (gw_conf or {}).get(CONF_DEVICES, {}) or {}
+            for platform, entries in devices.items():
+                for entry in entries or []:
+                    name = entry.get(CONF_NAME) or entry.get(CONF_ID)
+                    self._add_device(result, entry.get(CONF_ID), name, str(platform), entry.get(CONF_EEP), "device")
+                    sender = entry.get(CONF_SENDER)
+                    if isinstance(sender, dict):
+                        self._add_device(result, sender.get(CONF_ID), name, str(platform), sender.get(CONF_EEP), "sender")
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("[Monitor] Device list of gateway %s not available.", gateway.dev_id, exc_info=True)
+        return result
+
+    @staticmethod
+    def _add_device(result: dict, dev_id: Any, name: str, platform: str, eep_name: Any, role: str) -> None:
+        if not dev_id:
+            return
+        key = str(dev_id).split(" ")[0].upper()     # "00-00-00-01 left" -> address only
+        eep = None
+        if eep_name:
+            try:
+                eep = EEP.find(str(eep_name))
+            except Exception:  # noqa: BLE001
+                eep = None
+        if key not in result or role == "device":
+            result[key] = _DeviceInfo(name=name, platform=platform, eep_name=str(eep_name) if eep_name else None,
+                                      role=role, eep=eep)
+
+    # -- recording (any thread) ------------------------------------------------
+
+    def record_received(self, gateway: "EnOceanGateway", message: Any) -> None:
+        self._record(gateway, "rx", message)
+
+    def record_sent(self, gateway: "EnOceanGateway", message: Any) -> None:
+        self._record(gateway, "tx", message)
+
+    def _record(self, gateway: "EnOceanGateway", direction: str, message: Any) -> None:
+        try:
+            now = time.time()
+            with self._lock:
+                stats = self._gateways.get(gateway.dev_id)
+                if stats is None:
+                    return
+                if isinstance(message, EltakoPoll):
+                    # The FAM14 polls every bus position all the time. Only
+                    # counted - storing them would flush the ring in seconds.
+                    stats.polls_total += 1
+                    stats.poll_rate.add(now)
+                    stats.last_poll = now
+                    if isinstance(message.address, int):
+                        stats.polled_positions[message.address] = now
+                    return
+                if isinstance(message, EltakoDiscoveryReply):
+                    stats.discovery[message.reported_address] = {
+                        "position": message.reported_address,
+                        "size": message.reported_size,
+                        "memory_size": message.memory_size,
+                        "model": _hex(message.model),
+                        "is_fam": bool(message.is_fam),
+                        "seen": now,
+                    }
+                if direction == "rx":
+                    stats.rx_total += 1
+                    stats.rx_rate.add(now)
+                    stats.last_rx = now
+                else:
+                    stats.tx_total += 1
+                    stats.tx_rate.add(now)
+                    stats.last_tx = now
+
+                raw_address = getattr(message, "address", None)
+                address = _address_str(raw_address)
+                position = None
+                if isinstance(message, EltakoDiscoveryReply):
+                    position = message.reported_address
+                elif isinstance(raw_address, int) and not isinstance(raw_address, bool):
+                    position = raw_address
+                if direction == "rx" and address and address not in stats.devices:
+                    seen = stats.unknown_addresses.setdefault(address, [0, now])
+                    seen[0] += 1
+                    seen[1] = now
+
+                self._seq += 1
+                entry = {
+                    "seq": self._seq,
+                    "ts": now,
+                    "gw": gateway.dev_id,
+                    "dir": direction,
+                    "type": type(message).__name__,
+                    "address": address,
+                    "position": position,
+                    "org": _hex(getattr(message, "org", None)),
+                    "data": _hex(getattr(message, "data", None)),
+                    "status": _hex(getattr(message, "status", None)),
+                    "_msg": message,
+                }
+                self._ring.append(entry)
+                if self._subscribers:
+                    self._pending.append(entry)
+                    schedule = not self._flush_scheduled
+                    self._flush_scheduled = True
+                else:
+                    schedule = False
+            if schedule:
+                self._schedule_flush()
+        except Exception:  # noqa: BLE001 - must never disturb the bus thread
+            LOGGER.debug("[Monitor] Telegram could not be recorded.", exc_info=True)
+
+    def _schedule_flush(self) -> None:
+        loop = self.hass.loop
+        try:
+            if loop.is_closed():
+                return
+            loop.call_soon_threadsafe(self._schedule_flush_in_loop)
+        except RuntimeError:    # loop closed during shutdown
+            pass
+
+    @callback
+    def _schedule_flush_in_loop(self) -> None:
+        self.hass.loop.call_later(PUSH_BATCH_SECONDS, self._flush)
+
+    @callback
+    def _flush(self) -> None:
+        with self._lock:
+            pending, self._pending = self._pending, []
+            self._flush_scheduled = False
+            subscribers = list(self._subscribers.values())
+        if not pending or not subscribers:
+            return
+        rows = [self._row(e) for e in pending]
+        for send in subscribers:
+            try:
+                send(rows)
+            except Exception:  # noqa: BLE001
+                LOGGER.debug("[Monitor] Subscriber failed.", exc_info=True)
+
+    # -- views (event loop) ----------------------------------------------------
+
+    def _row(self, entry: dict) -> dict:
+        """Serializable view of a ring entry incl. device name and decoding."""
+        if "_view" in entry:
+            return entry["_view"]
+        stats = self._gateways.get(entry["gw"])
+        info = stats.devices.get(entry["address"]) if stats and entry["address"] else None
+        row = {k: v for k, v in entry.items() if not k.startswith("_")}
+        row["gw_name"] = _gateway_label(stats.gateway) if stats else f"Gateway {entry['gw']}"
+        if info:
+            row["name"] = info.name
+            row["platform"] = info.platform
+            row["eep"] = info.eep_name
+            row["role"] = info.role
+            row["decoded"] = _decode(info.eep, entry["_msg"])
+        else:
+            row["name"] = None
+            row["decoded"] = None
+        try:
+            row["raw"] = entry["_msg"].serialize().hex(" ").upper()
+        except Exception:  # noqa: BLE001
+            row["raw"] = None
+        entry["_view"] = row      # decoded once, entries are immutable
+        return row
+
+    def telegrams(self, limit: int = 500, gateway_id: int | None = None) -> list[dict]:
+        with self._lock:
+            entries = [e for e in self._ring if gateway_id is None or e["gw"] == gateway_id]
+        return [self._row(e) for e in entries[-limit:]]
+
+    def overview(self) -> dict:
+        now = time.time()
+        gateways = []
+        with self._lock:
+            items = list(self._gateways.values())
+        for s in sorted(items, key=lambda s: s.gateway.dev_id):
+            gw = s.gateway
+            try:
+                connected = bool(gw._bus is not None and gw._bus.is_active())
+            except Exception:  # noqa: BLE001
+                connected = False
+            gateways.append({
+                "id": gw.dev_id,
+                "name": _gateway_label(gw),
+                "full_name": gw.dev_name,
+                "type": gw.dev_type.value,
+                "type_label": _type_label(gw.dev_type.value),
+                "protocol": gw.native_protocol,
+                "base_id": b2s(gw.base_id[0]).upper(),
+                "serial_path": gw.serial_path,
+                "connected": connected,
+                "devices": len([d for d in s.devices.values() if d.role == "device"]),
+                "rx_total": s.rx_total,
+                "tx_total": s.tx_total,
+                "rx_per_minute": s.rx_rate.per_minute(now),
+                "tx_per_minute": s.tx_rate.per_minute(now),
+                "last_rx": s.last_rx,
+                "last_tx": s.last_tx,
+                "polls_total": s.polls_total,
+                "polls_per_minute": s.poll_rate.per_minute(now),
+                "last_poll": s.last_poll,
+                "polled_positions": sorted(s.polled_positions),
+                "discovery": sorted(s.discovery.values(), key=lambda d: d["position"]),
+                "unknown_addresses": [
+                    {"address": a, "count": c, "last": t}
+                    for a, (c, t) in sorted(s.unknown_addresses.items(), key=lambda i: -i[1][1])
+                ],
+            })
+        return {"now": now, "started": self.started, "ring_size": RING_SIZE, "gateways": gateways}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._ring.clear()
+            for s in self._gateways.values():
+                s.unknown_addresses.clear()
+
+    # -- subscriptions (event loop) -------------------------------------------
+
+    @callback
+    def subscribe(self, key: Any, send: Callable[[list[dict]], None]) -> Callable[[], None]:
+        with self._lock:
+            self._subscribers[key] = send
+
+        @callback
+        def unsubscribe() -> None:
+            with self._lock:
+                self._subscribers.pop(key, None)
+        return unsubscribe
+
+
+# ----------------------------------------------------------------------------
+# setup: websocket api + panel
+# ----------------------------------------------------------------------------
+
+def get_monitor(hass: HomeAssistant) -> TelegramMonitor | None:
+    return hass.data.get(DATA_ELTAKO, {}).get(DATA_MONITOR)
+
+
+async def async_setup_monitor(hass: HomeAssistant) -> TelegramMonitor:
+    """Create the monitor and register websocket commands and panel (once)."""
+    monitor = get_monitor(hass)
+    if monitor is not None:
+        return monitor
+    monitor = TelegramMonitor(hass)
+    hass.data.setdefault(DATA_ELTAKO, {})[DATA_MONITOR] = monitor
+
+    websocket_api.async_register_command(hass, ws_overview)
+    websocket_api.async_register_command(hass, ws_telegrams)
+    websocket_api.async_register_command(hass, ws_subscribe)
+    websocket_api.async_register_command(hass, ws_clear)
+
+    try:
+        await _async_register_panel(hass)
+    except Exception:  # noqa: BLE001 - the integration works without the panel
+        LOGGER.warning("[Monitor] Panel could not be registered.", exc_info=True)
+    return monitor
+
+
+async def _async_register_panel(hass: HomeAssistant) -> None:
+    from homeassistant.components import panel_custom
+    from homeassistant.components.http import StaticPathConfig
+
+    directory = Path(__file__).parent / "frontend"
+    version = await hass.async_add_executor_job(lambda: int((directory / PANEL_FILE).stat().st_mtime))
+    await hass.http.async_register_static_paths(
+        [StaticPathConfig(PANEL_STATIC_URL, str(directory), False)]
+    )
+    await panel_custom.async_register_panel(
+        hass,
+        frontend_url_path=PANEL_URL_PATH,
+        webcomponent_name=PANEL_COMPONENT,
+        sidebar_title="Eltako",
+        sidebar_icon="mdi:access-point-network",
+        module_url=f"{PANEL_STATIC_URL}/{PANEL_FILE}?v={version}",
+        require_admin=True,
+        config={},
+    )
+    LOGGER.info("[Monitor] Panel 'Eltako' registered (/%s).", PANEL_URL_PATH)
+
+
+def _monitor_or_error(hass: HomeAssistant, connection, msg) -> TelegramMonitor | None:
+    monitor = get_monitor(hass)
+    if monitor is None:
+        connection.send_error(msg["id"], "not_enabled", "Eltako monitor is not enabled")
+    return monitor
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): WS_OVERVIEW})
+@callback
+def ws_overview(hass: HomeAssistant, connection, msg) -> None:
+    if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], monitor.overview())
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): WS_TELEGRAMS,
+    vol.Optional("limit", default=500): vol.All(int, vol.Range(min=1, max=RING_SIZE)),
+    vol.Optional("gateway"): int,
+})
+@callback
+def ws_telegrams(hass: HomeAssistant, connection, msg) -> None:
+    if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], monitor.telegrams(msg["limit"], msg.get("gateway")))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): WS_SUBSCRIBE})
+@callback
+def ws_subscribe(hass: HomeAssistant, connection, msg) -> None:
+    if (monitor := _monitor_or_error(hass, connection, msg)) is None:
+        return
+
+    @callback
+    def send(rows: list[dict]) -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], {"telegrams": rows}))
+
+    connection.subscriptions[msg["id"]] = monitor.subscribe((id(connection), msg["id"]), send)
+    connection.send_result(msg["id"])
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): WS_CLEAR})
+@callback
+def ws_clear(hass: HomeAssistant, connection, msg) -> None:
+    if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
+        monitor.clear()
+        connection.send_result(msg["id"])

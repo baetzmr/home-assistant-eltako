@@ -221,6 +221,8 @@ class EnOceanGateway:
         self._attr_dev_name = config_helpers.get_gateway_name(dev_name, dev_type.value, dev_id, base_id)
 
         self._bus = None
+        # Optional telegram monitor (monitor.py, general_settings: enable_panel).
+        self.monitor = None
 
     def set_connection_state_changed_handler(self, handler):
         self._connection_state_handler = handler
@@ -513,6 +515,12 @@ class EnOceanGateway:
             if not isinstance(msg, ESP2Message):
                 return
 
+            if self.monitor is not None:
+                try:
+                    self.monitor.record_sent(self, msg)
+                except Exception:  # noqa: BLE001
+                    LOGGER.debug("[Gateway] [Id: %d] Monitor failed.", self.dev_id, exc_info=True)
+
             # serialize().hex() nur berechnen, wenn wirklich geloggt wird
             if LOGGER.isEnabledFor(logging.DEBUG):
                 LOGGER.debug(
@@ -531,6 +539,14 @@ class EnOceanGateway:
     def _callback_receive_message_from_serial_bus(self, message):
         # Ein einzelnes fehlerhaftes Telegramm darf NIEMALS den Empfangs-Thread beenden.
         try:
+            # Monitor first: it also counts the FAM14 polls dropped below.
+            # Isolated: a monitor problem must never cost a telegram.
+            if self.monitor is not None:
+                try:
+                    self.monitor.record_received(self, message)
+                except Exception:  # noqa: BLE001
+                    LOGGER.debug("[Gateway] [Id: %d] Monitor failed.", self.dev_id, exc_info=True)
+
             if type(message) in [EltakoPoll]:
                 return
 
@@ -550,7 +566,9 @@ class EnOceanGateway:
             # Nur adressbehaftete Telegramme adress-spezifisch dispatchen.
             # Basis-ESP2Message (ACK/Response/Base-ID) hat kein .address -> überspringen.
             address = getattr(message, "address", None)
-            if address is None:
+            # Eltako bus control telegrams (discovery reply, memory response,
+            # ...) carry a bus position (int) instead of a 4-byte address.
+            if not isinstance(address, (bytes, bytearray)) or len(address) != 4:
                 return
 
             addr_str = b2s(address)
