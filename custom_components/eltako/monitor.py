@@ -19,7 +19,9 @@ send and shows it in a panel in the Home Assistant sidebar:
   the signal strength (dBm, ESP3 gateways) show per device and gateway what
   arrives directly and what only via a repeater. A repeated copy of a
   telegram the same gateway already received is counted, not a new event,
-* the learned FAM14 radio base id is stored and known again after a restart.
+* the learned FAM14 radio base id is stored and known again after a restart,
+* devices: every configured device with its last telegram (stored, survives a
+  restart) and whether it is silent for longer than usual for this device.
 
 Thread model: ``record_*`` is called from the reader threads of the bus
 library (RS485 / ESP3) and from the HA event loop. It only takes a lock,
@@ -36,6 +38,7 @@ import enum
 import threading
 import time
 from collections import deque
+from datetime import timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -43,15 +46,18 @@ from typing import TYPE_CHECKING, Any, Callable
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
-from homeassistant.const import CONF_DEVICES, CONF_ID, CONF_NAME
+from homeassistant.const import (CONF_DEVICE_CLASS, CONF_DEVICES, CONF_ID, CONF_NAME,
+                                 EVENT_HOMEASSISTANT_STOP)
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from eltakobus.eep import EEP
 from eltakobus.message import EltakoDiscoveryReply, EltakoPoll
 from eltakobus.util import b2s
 
-from .const import (CONF_EEP, CONF_GATEWAY, CONF_SENDER, DATA_ELTAKO, ELTAKO_CONFIG, GATEWAY_DEFAULT_NAME,
+from .const import (CONF_EEP, CONF_GATEWAY, CONF_SENDER, DATA_ELTAKO, DOMAIN, ELTAKO_CONFIG, GATEWAY_DEFAULT_NAME,
                     LOGGER, OLD_GATEWAY_DEFAULT_NAME)
 
 if TYPE_CHECKING:
@@ -77,6 +83,19 @@ RECENT_EVENTS = 128
 STORAGE_KEY = "eltako_monitor"
 STORAGE_VERSION = 1
 STORAGE_SAVE_DELAY = 5
+STORAGE_INTERVAL = timedelta(minutes=15)    # last telegram per device
+
+# Silence of devices that report by themselves. All times are "observed time":
+# the clock only runs while the monitor runs, so a stopped Home Assistant
+# neither creates a gap nor a false warning.
+SMOKE_LIMIT = 25 * 3600     # same limit as EltakoSmokeDetector (sensor "Online")
+SILENCE_FACTOR = 3          # x longest gap of the last days
+SILENCE_MIN = 2 * 3600
+LEARN_TIME = 24 * 3600      # observe at least one day ...
+LEARN_GAPS = 10             # ... and this many gaps before judging
+NEVER_LIMIT = 48 * 3600
+GAP_MIN = 10                # shorter gaps belong to one burst
+GAP_DAYS = 7
 
 WS_OVERVIEW = "eltako/monitor/overview"
 WS_TELEGRAMS = "eltako/monitor/telegrams"
@@ -84,6 +103,7 @@ WS_SUBSCRIBE = "eltako/monitor/subscribe"
 WS_CLEAR = "eltako/monitor/clear"
 WS_RECEPTION = "eltako/monitor/reception"
 WS_BUS = "eltako/monitor/bus"
+WS_DEVICES = "eltako/monitor/devices"
 
 BUS_PREFIX = b"\x00\x00\x00"
 
@@ -218,6 +238,33 @@ class _DeviceInfo:
     eep_name: str | None
     role: str = "device"            # "device" or "sender"
     eep: EEP | None = None
+    sender: str | None = None       # sender address of an actuator
+    device_class: str | None = None
+
+
+@dataclass
+class _Health:
+    """When a device reported; *_obs = observed time, see SILENCE_*."""
+    known_obs: float                                     # first seen in the configuration
+    last: float | None = None                            # wall clock of the last telegram
+    last_obs: float | None = None
+    first_obs: float | None = None
+    gaps: int = 0
+    max_gap: dict[int, float] = field(default_factory=dict)   # observed day -> longest gap
+
+    def seen(self, now: float, obs: float) -> None:
+        if self.last_obs is None:
+            self.first_obs = obs
+        else:
+            gap = obs - self.last_obs
+            if gap >= GAP_MIN:
+                self.gaps += 1
+                day = int(obs // 86400)
+                self.max_gap[day] = max(gap, self.max_gap.get(day, 0))
+                while len(self.max_gap) > GAP_DAYS:
+                    del self.max_gap[min(self.max_gap)]
+        self.last = now
+        self.last_obs = obs
 
 
 @dataclass
@@ -237,6 +284,7 @@ class _GatewayStats:
     discovery: dict[int, dict] = field(default_factory=dict)
     unknown_addresses: dict[str, list] = field(default_factory=dict)   # addr -> [count, last]
     bus_seen: dict[int, list] = field(default_factory=dict)            # position -> [count, last, type]
+    repeat_seen: bool = False      # bus gateway: a telegram with repeater counter > 0 was seen
 
     @property
     def is_bus(self) -> bool:
@@ -257,7 +305,7 @@ class _Event:
     sent: bool
     gws: dict[int, float] = field(default_factory=dict)   # gateways that RECEIVED it (not the sender)
     rc: dict[int, int] = field(default_factory=dict)      # gw -> repeater counter of its first copy
-    repeated_only: bool = False                            # every gateway got it only via repeater
+    radio: str | None = None       # radio gateways: "direct", "repeated" (only via repeater) or None
 
 
 @dataclass
@@ -294,7 +342,8 @@ class _Reception:
     direct: dict[int, int] = field(default_factory=dict)     # gw -> first copies with counter 0
     repeated: dict[int, int] = field(default_factory=dict)   # gw -> first copies with counter > 0
     copies: dict[int, int] = field(default_factory=dict)     # gw -> additional repeated copies
-    repeated_only: int = 0                                   # events no gateway received directly
+    radio_events: int = 0                                    # events a radio gateway received
+    repeated_only: int = 0                                   # ... of these none directly
     signal: dict[tuple, _Signal] = field(default_factory=dict)   # (gw, "direct"|"repeated") -> dBm
     echo: bool = False                                       # own telegram heard back
 
@@ -325,7 +374,11 @@ class TelegramMonitor:
         self._fam14: dict[int, dict] = {}
         self._fam14_votes: dict[tuple, int] = {}
         self._store: Store | None = None
+        self._health: dict[tuple, _Health] = {}
+        self._last_entry: dict[tuple, dict] = {}     # last telegram (pushbutton: last press)
+        self._observed_before = 0.0
         self.started = time.time()
+        self.reception_since = self.started
 
     # -- gateways -------------------------------------------------------------
 
@@ -339,6 +392,10 @@ class TelegramMonitor:
                 stats.gateway = gateway
                 stats.devices = devices
             self._gateways[gateway.dev_id] = stats
+            obs = self._observed(time.time())
+            for address, info in devices.items():
+                if info.role == "device":
+                    self._health.setdefault((gateway.dev_id, address), _Health(known_obs=obs))
 
     def unregister_gateway(self, gateway: "EnOceanGateway") -> None:
         with self._lock:
@@ -358,7 +415,12 @@ class TelegramMonitor:
                     name = entry.get(CONF_NAME) or entry.get(CONF_ID)
                     self._add_device(result, entry.get(CONF_ID), name, str(platform), entry.get(CONF_EEP), "device")
                     sender = entry.get(CONF_SENDER)
+                    info = result.get(str(entry.get(CONF_ID)).split(" ")[0].upper())
+                    if info is not None:
+                        info.device_class = str(entry[CONF_DEVICE_CLASS]) if entry.get(CONF_DEVICE_CLASS) else None
                     if isinstance(sender, dict):
+                        if info is not None and sender.get(CONF_ID):
+                            info.sender = str(sender[CONF_ID]).split(" ")[0].upper()
                         self._add_device(result, sender.get(CONF_ID), name, str(platform), sender.get(CONF_EEP), "sender")
         except Exception:  # noqa: BLE001
             LOGGER.debug("[Monitor] Device list of gateway %s not available.", gateway.dev_id, exc_info=True)
@@ -504,6 +566,38 @@ class TelegramMonitor:
 
     # -- events (caller holds the lock) ----------------------------------------
 
+    def _observed(self, now: float) -> float:
+        return self._observed_before + max(0.0, now - self.started)
+
+    def _note_seen(self, key: tuple, info: _DeviceInfo | None, entry: dict, now: float) -> None:
+        if info is None or info.role != "device":
+            return
+        obs = self._observed(now)
+        self._health.setdefault(key, _Health(known_obs=obs)).seen(now, obs)
+        # keep the press of a pushbutton, not its release
+        if not ((info.eep_name or "").startswith("F6-02") and entry["data"] == "00"):
+            self._last_entry[key] = entry
+
+    @staticmethod
+    def _count_radio(rec: _Reception, event: _Event, stats: _GatewayStats, rc: int | None) -> None:
+        """Repeater needed? Judged by radio gateways only.
+
+        It is not certain that the FAM14 passes the repeater counter on to the
+        bus. "0" on the bus is therefore no proof of direct reception.
+        """
+        if rc is None:
+            return
+        if stats.is_bus:
+            stats.repeat_seen = stats.repeat_seen or rc > 0
+            return
+        if event.radio is None:
+            rec.radio_events += 1
+            event.radio = "repeated" if rc > 0 else "direct"
+            rec.repeated_only += rc > 0
+        elif event.radio == "repeated" and rc == 0:
+            event.radio = "direct"
+            rec.repeated_only -= 1
+
     def _track_event(self, entry: dict, stats: _GatewayStats, now: float) -> None:
         gw_id = entry["gw"]
         address = entry["address"]
@@ -541,8 +635,7 @@ class TelegramMonitor:
             self._event_seq += 1
             event = _Event(id=self._event_seq, ts=now, key=key, payload=payload, first_seq=entry["seq"],
                            first_gw=gw_id, first_addr=address, first_is_bus=stats.is_bus,
-                           sent=not rx, gws={gw_id: now} if rx else {}, rc={gw_id: rc} if rx else {},
-                           repeated_only=rx and rc is not None and rc > 0)
+                           sent=not rx, gws={gw_id: now} if rx else {}, rc={gw_id: rc} if rx else {})
             self._events.append(event)
             entry["event"] = event.id
             if rx and key[0] != "?":
@@ -553,8 +646,8 @@ class TelegramMonitor:
                 rec.addresses.add((gw_id, address))
                 rec.echo = rec.echo or (info is not None and info.role == "sender")
                 self._count_first(rec, gw_id, rc, entry["dbm"])
-                if event.repeated_only:
-                    rec.repeated_only += 1
+                self._count_radio(rec, event, stats, rc)
+                self._note_seen(key, info, entry, now)
             return
 
         first_echo = event.sent and not event.gws     # own telegram, first time heard back
@@ -565,16 +658,10 @@ class TelegramMonitor:
         entry["delay_ms"] = round((now - event.ts) * 1000)
         if rx and key[0] != "?":
             rec = self._reception.setdefault(key, _Reception())
-            repeated = rc is not None and rc > 0
             if first_echo:
                 rec.events += 1
                 rec.echo = True
-                event.repeated_only = repeated
-                if repeated:
-                    rec.repeated_only += 1
-            elif event.repeated_only and not repeated:
-                event.repeated_only = False
-                rec.repeated_only -= 1
+            self._count_radio(rec, event, stats, rc)
             rec.per_gw[gw_id] = rec.per_gw.get(gw_id, 0) + 1
             delay = rec.delay.setdefault(gw_id, [0.0, 0])
             delay[0] += now - event.ts
@@ -677,6 +764,8 @@ class TelegramMonitor:
                 rec.addresses.add((radio_gw, ev.first_addr))
                 entry = next((e for e in self._ring if e["seq"] == ev.first_seq), None)
                 self._count_first(rec, radio_gw, ev.rc.get(radio_gw), entry["dbm"] if entry else None)
+                if radio_gw in self._gateways:
+                    self._count_radio(rec, target, self._gateways[radio_gw], ev.rc.get(radio_gw))
             self._events.remove(ev)
             if ev.ts >= target.ts:
                 for entry in reversed(self._ring):
@@ -690,17 +779,38 @@ class TelegramMonitor:
     # -- persistence -----------------------------------------------------------
 
     def load(self, data: dict | None) -> None:
-        """Restore the learned FAM14 radio ids."""
+        """Restore the learned FAM14 radio ids and the last telegram per device."""
         try:
             for bus_gw, item in ((data or {}).get("fam14") or {}).items():
                 self._fam14[int(bus_gw)] = {"base": _addr_int(item["base"]), "radio_gw": int(item["radio_gw"]),
                                             "since": None, "stored": True}
         except Exception:  # noqa: BLE001 - a broken file must not stop the integration
             LOGGER.warning("[Monitor] Stored data could not be read.", exc_info=True)
+        try:
+            health = {}
+            for key, h in ((data or {}).get("devices") or {}).items():
+                gw_id, address = key.split(":", 1)
+                health[(int(gw_id), address)] = _Health(
+                    known_obs=float(h["known"]), last=h["last"], last_obs=h["last_obs"], first_obs=h["first_obs"],
+                    gaps=int(h["gaps"]), max_gap={int(d): float(g) for d, g in h["max_gap"].items()})
+            observed = float((data or {}).get("observed") or 0)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("[Monitor] Stored device data could not be read.", exc_info=True)
+            return
+        self._observed_before = observed
+        self._health.update(health)
 
     def _data_to_save(self) -> dict:
         with self._lock:
-            return {"fam14": {str(gw): {"base": _int_addr(v["base"]), "radio_gw": v["radio_gw"]}
+            devices = {}
+            for (gw_id, address), h in self._health.items():
+                stats = self._gateways.get(gw_id)
+                if stats is not None and address not in stats.devices:
+                    continue            # removed from the configuration
+                devices[f"{gw_id}:{address}"] = {
+                    "known": round(h.known_obs), "last": h.last, "last_obs": h.last_obs, "first_obs": h.first_obs,
+                    "gaps": h.gaps, "max_gap": {str(d): round(g) for d, g in h.max_gap.items()}}
+            return {"observed": round(self._observed(time.time())), "devices": devices, "fam14": {str(gw): {"base": _int_addr(v["base"]), "radio_gw": v["radio_gw"]}
                               for gw, v in self._fam14.items()}}
 
     def _schedule_save(self) -> None:
@@ -794,6 +904,8 @@ class TelegramMonitor:
         else:
             row["name"] = None
         row["known"] = key[0] != "?"
+        row["key"] = f"{key[0]}:{key[1]}" if row["known"] else None
+        row["device_class"] = info.device_class if info else None
         row["echo"] = bool(info and info.role == "sender" and entry["dir"] == "rx")
         return row
 
@@ -852,7 +964,8 @@ class TelegramMonitor:
         now = time.time()
         devices = []
         with self._lock:
-            gateways = [{"id": s.gateway.dev_id, "name": _gateway_label(s.gateway), "is_bus": s.is_bus}
+            gateways = [{"id": s.gateway.dev_id, "name": _gateway_label(s.gateway), "is_bus": s.is_bus,
+                         "repeat_seen": s.repeat_seen}
                         for s in sorted(self._gateways.values(), key=lambda s: s.gateway.dev_id)]
             for key, rec in self._reception.items():
                 gw_id, address = key
@@ -874,13 +987,89 @@ class TelegramMonitor:
                     "direct": {str(g): n for g, n in rec.direct.items()},
                     "repeated": {str(g): n for g, n in rec.repeated.items()},
                     "copies": {str(g): n for g, n in rec.copies.items()},
+                    "radio_events": rec.radio_events,
                     "repeated_only": rec.repeated_only,
                     "radio": bool(rec.direct or rec.repeated),
                     "echo": rec.echo,
                     "signal": self._signal_view(rec),
                 })
         devices.sort(key=lambda d: ((d["name"] or "~").lower(), d["address"]))
-        return {"now": now, "started": self.started, "gateways": gateways, "devices": devices}
+        return {"now": now, "started": self.started, "since": self.reception_since,
+                "gateways": gateways, "devices": devices}
+
+    @staticmethod
+    def _silence_limit(info: _DeviceInfo, h: _Health) -> float | None:
+        """Observed seconds without a telegram that are unusual; None = no judgement."""
+        eep = info.eep_name or ""
+        if eep == "F6-05-02":
+            return SMOKE_LIMIT
+        # Actuators and pushbuttons only report when used. A5-07-01 is a
+        # presence tracker here: silence means "not at home".
+        if info.platform not in ("sensor", "binary_sensor") or eep.startswith("F6") or eep == "A5-07-01":
+            return None
+        if h.last_obs is None:
+            return NEVER_LIMIT
+        if h.gaps < LEARN_GAPS or h.last_obs - (h.first_obs or 0) < LEARN_TIME or not h.max_gap:
+            return None
+        return max(SILENCE_MIN, SILENCE_FACTOR * max(h.max_gap.values()))
+
+    def devices(self) -> dict:
+        """All configured devices with registry data, last telegram and health."""
+        now = time.time()
+        result, entries = [], []
+        with self._lock:
+            obs = self._observed(now)
+            for s in sorted(self._gateways.values(), key=lambda s: s.gateway.dev_id):
+                gw_id = s.gateway.dev_id
+                for address, info in s.devices.items():
+                    if info.role != "device":
+                        continue
+                    h = self._health.setdefault((gw_id, address), _Health(known_obs=obs))
+                    limit = self._silence_limit(info, h)
+                    silent_for = obs - (h.last_obs if h.last_obs is not None else h.known_obs)
+                    problem = None
+                    if limit is not None and silent_for > limit:
+                        problem = "silent" if h.last_obs is not None else "never"
+                    result.append({
+                        "key": f"{gw_id}:{address}", "address": address, "name": info.name,
+                        "platform": info.platform, "eep": info.eep_name, "sender": info.sender,
+                        "device_class": info.device_class, "gw": gw_id, "gw_name": _gateway_label(s.gateway),
+                        "last": h.last, "problem": problem, "limit": round(limit) if limit is not None else None,
+                        "last_telegram": None,
+                    })
+                    entry = self._last_entry.get((gw_id, address))
+                    if entry is not None:
+                        entries.append((result[-1], entry))
+        rows = self._rows([e for _, e in entries])
+        for (device, _), row in zip(entries, rows):
+            device["last_telegram"] = row
+        with self._lock:
+            entry_ids = {g: getattr(s.gateway, "config_entry_id", None) for g, s in self._gateways.items()}
+        for device in result:
+            device.update(self._registry_info(device["address"], entry_ids.get(device["gw"])))
+        return {"now": now, "devices": result}
+
+    def _registry_info(self, address: str, config_entry_id: str | None) -> dict:
+        """Area and entities from the registries (event loop only)."""
+        info: dict[str, Any] = {"device_id": None, "area": None, "entities": []}
+        try:
+            registry = dr.async_get(self.hass)
+            if hasattr(registry, "async_get_device_by_identifier"):
+                device = registry.async_get_device_by_identifier((DOMAIN, address), config_entry_id)
+            else:       # older Home Assistant
+                device = registry.async_get_device(identifiers={(DOMAIN, address)})
+            if device is None:
+                return info
+            entities = [e for e in er.async_entries_for_device(er.async_get(self.hass), device.id)
+                        if e.platform == DOMAIN]
+            area_id = device.area_id or next((e.area_id for e in entities if e.area_id), None)
+            area = ar.async_get(self.hass).async_get_area(area_id) if area_id else None
+            info["device_id"] = device.id
+            info["area"] = area.name if area else None
+            info["entities"] = [e.entity_id for e in entities]
+        except Exception:  # noqa: BLE001 - cards work without registry data
+            LOGGER.debug("[Monitor] No registry data for %s.", address, exc_info=True)
+        return info
 
     @staticmethod
     def _signal_view(rec: _Reception) -> dict:
@@ -922,13 +1111,19 @@ class TelegramMonitor:
                 })
         return {"now": now, "started": self.started, "gateways": result}
 
-    def clear(self) -> None:
+    def clear(self, scope: str = "all") -> None:
+        """Clear the telegram list and/or the reception counters."""
         with self._lock:
-            self._ring.clear()
-            self._events.clear()
-            self._reception.clear()
-            for s in self._gateways.values():
-                s.unknown_addresses.clear()
+            if scope in ("all", "telegrams"):
+                self._ring.clear()
+                for s in self._gateways.values():
+                    s.unknown_addresses.clear()
+            if scope in ("all", "reception"):
+                self._events.clear()
+                self._reception.clear()
+                self.reception_since = time.time()
+                for s in self._gateways.values():
+                    s.repeat_seen = False
 
     # -- subscriptions (event loop) -------------------------------------------
 
@@ -966,7 +1161,14 @@ async def async_setup_monitor(hass: HomeAssistant) -> TelegramMonitor:
     except Exception:  # noqa: BLE001
         LOGGER.warning("[Monitor] Storage not available.", exc_info=True)
 
-    for command in (ws_overview, ws_telegrams, ws_subscribe, ws_clear, ws_reception, ws_bus):
+    @callback
+    def _save(_now_or_event=None) -> None:
+        monitor._save_in_loop()
+
+    async_track_time_interval(hass, _save, STORAGE_INTERVAL, cancel_on_shutdown=True)
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _save)
+
+    for command in (ws_overview, ws_telegrams, ws_subscribe, ws_clear, ws_reception, ws_bus, ws_devices):
         websocket_api.async_register_command(hass, command)
 
     try:
@@ -1034,6 +1236,14 @@ def ws_reception(hass: HomeAssistant, connection, msg) -> None:
 
 
 @websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): WS_DEVICES})
+@callback
+def ws_devices(hass: HomeAssistant, connection, msg) -> None:
+    if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], monitor.devices())
+
+
+@websocket_api.require_admin
 @websocket_api.websocket_command({vol.Required("type"): WS_BUS})
 @callback
 def ws_bus(hass: HomeAssistant, connection, msg) -> None:
@@ -1057,9 +1267,12 @@ def ws_subscribe(hass: HomeAssistant, connection, msg) -> None:
 
 
 @websocket_api.require_admin
-@websocket_api.websocket_command({vol.Required("type"): WS_CLEAR})
+@websocket_api.websocket_command({
+    vol.Required("type"): WS_CLEAR,
+    vol.Optional("scope", default="all"): vol.In(("all", "telegrams", "reception")),
+})
 @callback
 def ws_clear(hass: HomeAssistant, connection, msg) -> None:
     if (monitor := _monitor_or_error(hass, connection, msg)) is not None:
-        monitor.clear()
+        monitor.clear(msg["scope"])
         connection.send_result(msg["id"])

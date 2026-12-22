@@ -363,7 +363,10 @@ class TestRepeater(unittest.TestCase):
         m.record_received(bus, radio4bs("05921460", "7600F00F", status=0x00))   # FAM14 heard it directly
         dev = self._dev(m, "05-92-14-60")
         self.assertEqual(dev["events"], 2)
-        self.assertEqual(dev["repeated_only"], 1)
+        # judged by the radio gateway only: "direct" on the bus is no proof
+        self.assertEqual(dev["repeated_only"], 2)
+        self.assertEqual(dev["radio_events"], 2)
+        self.assertTrue(m.reception()["gateways"][0]["repeat_seen"])
         self.assertEqual(dev["repeated"], {"2": 2, "1": 1})
         self.assertEqual(dev["direct"], {"1": 1})
         self.assertTrue(dev["radio"])
@@ -404,7 +407,7 @@ class TestRepeater(unittest.TestCase):
         self.assertEqual(m.telegrams()[-1]["dup_of"], m.telegrams()[0]["seq"])
         g = m.overview()["gateways"][0]
         self.assertTrue(g["fam14_stored"])
-        self.assertEqual(m._data_to_save(), {"fam14": {"1": {"base": "FF-A6-49-80", "radio_gw": 2}}})
+        self.assertEqual(m._data_to_save()["fam14"], {"1": {"base": "FF-A6-49-80", "radio_gw": 2}})
         m.load({"fam14": "kaputt"})                              # broken file: ignored
 
     def test_stored_id_replaced_only_by_consistent_new_one(self):
@@ -431,7 +434,99 @@ class TestRepeater(unittest.TestCase):
         self.assertEqual(dev["events"], 1)
         self.assertEqual(dev["repeated"], {"2": 1})
         self.assertEqual(dev["direct"], {"1": 1})
-        self.assertEqual(dev["repeated_only"], 0)
+        self.assertEqual(dev["repeated_only"], 1)
+
+
+class TestDevices(unittest.TestCase):
+    """Device list, silence detection in observed time, persistence."""
+    H = 3600
+
+    def _at(self, m, seconds):
+        return mock.patch.object(mon.time, "time", return_value=m.started + seconds)
+
+    def _dev(self, m, key):
+        return next(d for d in m.devices()["devices"] if d["key"] == key)
+
+    def _smoke(self, m):
+        m._gateways[2].devices["05-17-56-F9"] = mon._DeviceInfo("Rauchmelder", "binary_sensor", "F6-05-02")
+        m._gateways[2].devices["05-1D-FF-AF"] = mon._DeviceInfo("Wetter", "sensor", "A5-13-01")
+
+    def test_list_and_last_telegram(self):
+        m, bus, radio = make(both=True)
+        self.assertEqual(len(m.devices()["devices"]), 6)          # senders are no devices
+        self.assertEqual(self._dev(m, "1:00-00-00-01")["sender"], "EF-00-00-01")
+        m.record_received(bus, rps("0033D03A", b"\x30"))
+        m.record_received(bus, rps("0033D03A", b"\x00", 0x20))   # release does not hide the press
+        dev = self._dev(m, "1:00-33-D0-3A")
+        self.assertEqual(dev["last_telegram"]["data"], "30")
+        self.assertIsNotNone(dev["last"])
+        # the FAM14 copy on the other gateway counts for the same device
+        m.record_received(bus, radio4bs("05921460"))
+        self.assertIsNotNone(self._dev(m, "2:05-92-14-60")["last"])
+
+    def test_smoke_detector_silent_after_25h(self):
+        m, bus, radio = make(both=True)
+        self._smoke(m)
+        with self._at(m, 60):
+            self.assertIsNone(self._dev(m, "2:05-17-56-F9")["problem"])
+            m.record_received(radio, rps("051756F9", b"\x00"))
+        with self._at(m, 25 * self.H):
+            self.assertIsNone(self._dev(m, "2:05-17-56-F9")["problem"])
+        with self._at(m, 26 * self.H):
+            self.assertEqual(self._dev(m, "2:05-17-56-F9")["problem"], "silent")
+
+    def test_interval_is_learned(self):
+        m, bus, radio = make(both=True)
+        self._smoke(m)
+        for i in range(60):                                        # every 30 min for 30 h
+            with self._at(m, i * 1800):
+                m.record_received(radio, radio4bs("051DFFAF", f"{i:02X}400318"))
+        end = 59 * 1800
+        with self._at(m, end + 1.9 * self.H):
+            self.assertIsNone(self._dev(m, "2:05-1D-FF-AF")["problem"])
+        with self._at(m, end + 2.1 * self.H):
+            self.assertEqual(self._dev(m, "2:05-1D-FF-AF")["problem"], "silent")
+
+    def test_no_warning_without_basis(self):
+        m, bus, radio = make(both=True)
+        self._smoke(m)
+        m.record_received(radio, radio4bs("051DFFAF", "10400318"))
+        m.record_received(radio, radio4bs("05921460"))
+        m.record_received(bus, bus_status(1))
+        m.record_received(bus, rps("0033D03A"))
+        with self._at(m, 500 * self.H):
+            for key in ("2:05-1D-FF-AF", "2:05-92-14-60", "1:00-00-00-01", "1:00-33-D0-3A", "1:00-00-00-14"):
+                self.assertIsNone(self._dev(m, key)["problem"], key)
+
+    def test_restart_and_downtime(self):
+        m, bus, radio = make(both=True)
+        self._smoke(m)
+        with self._at(m, 10 * self.H):
+            m.record_received(radio, rps("051756F9", b"\x00"))
+        with self._at(m, 20 * self.H):
+            data = m._data_to_save()
+            last = self._dev(m, "2:05-17-56-F9")["last"]
+        # Home Assistant off for 3 days, then started again
+        m2, bus2, radio2 = make(both=True)
+        self._smoke(m2)
+        m2.load(__import__("json").loads(__import__("json").dumps(data)))
+        self.assertEqual(self._dev(m2, "2:05-17-56-F9")["last"], last)
+        with self._at(m2, 14 * self.H):                            # 10 h + 14 h observed
+            self.assertIsNone(self._dev(m2, "2:05-17-56-F9")["problem"])
+        with self._at(m2, 16 * self.H):
+            self.assertEqual(self._dev(m2, "2:05-17-56-F9")["problem"], "silent")
+        m2.load({"devices": {"x": 1}})                             # broken: ignored
+        self.assertEqual(self._dev(m2, "2:05-17-56-F9")["last"], last)
+
+    def test_clear_scopes(self):
+        m, bus, radio = make(both=True)
+        m.record_received(radio, radio4bs("05921460"))
+        m.clear("telegrams")
+        self.assertEqual((len(m.telegrams()), len(m.reception()["devices"])), (0, 1))
+        m.record_received(radio, radio4bs("05921460", "7600F00F"))
+        m.clear("reception")
+        self.assertEqual((len(m.telegrams()), len(m.reception()["devices"])), (1, 0))
+        self.assertIsNotNone(self._dev(m, "2:05-92-14-60")["last"])   # last telegram stays
 
 
 class TestGatewayHook(unittest.TestCase):

@@ -19,7 +19,8 @@ function ago(ts, now) {
   if (m < 60) return `vor ${m} min`;
   const h = Math.floor(m / 60);
   if (h < 24) return `vor ${h} h ${m % 60} min`;
-  return `vor ${Math.floor(h / 24)} d`;
+  const d = Math.floor(h / 24);
+  return d === 1 ? "vor 1 Tag" : `vor ${d} Tagen`;
 }
 
 function clock(ts) {
@@ -53,6 +54,83 @@ function sigClass(dbm) {
 }
 
 const dbmText = (dbm) => `${String(dbm).replace("-", "−")} dBm`;
+
+// --------------------------------------------------------- plain language
+
+const ROCKER = ["links unten", "links oben", "rechts unten", "rechts oben"];
+const MIN_EVENTS = 10;          // fewer telegrams: no verdict on the reception
+
+function num(v, digits = 1) {
+  return Number(v).toLocaleString("de-DE", { minimumFractionDigits: 0, maximumFractionDigits: digits });
+}
+
+// Meaning of a telegram in plain German, "" if there is none.
+function meaning(r) {
+  const eep = r.eep || "", d = r.decoded || {};
+  const byte = r.data ? parseInt(r.data.slice(0, 2), 16) : null;
+  if (eep === "F6-05-02") return { 0x00: "Ruhe", 0x10: "Alarm", 0x30: "Batterie schwach" }[byte] || "";
+  if (eep.startsWith("F6-02")) {
+    if (byte === 0) return "losgelassen";
+    if (r.device_class === "motion") return "Bewegung";
+    if (byte === null || !(byte & 0x10)) return "";
+    const second = byte & 0x01 ? ` + ${ROCKER[(byte >> 1) & 3]}` : "";
+    return `${ROCKER[(byte >> 5) & 3]}${second} gedrückt`;
+  }
+  if (eep === "M5-38-08") return d.state === undefined ? "" : (d.state ? "An" : "Aus");
+  if (eep === "A5-38-08") {
+    if (d["switching.switching_command"] !== undefined) return d["switching.switching_command"] ? "Befehl: An" : "Befehl: Aus";
+    if (d["dimming.dimming_value"] !== undefined) return `Befehl: Dimmen ${num(d["dimming.dimming_value"], 0)}`;
+    return "";
+  }
+  if (eep === "G5-3F-7F") {
+    const st = { 0x01: "fährt auf", 0x02: "fährt zu", 0x50: "ganz geschlossen", 0x70: "ganz offen" }[d.state];
+    if (st) return st;
+    if (d.time !== undefined) return `gestoppt nach ${num(d.time / 10)} s ${d.direction === 1 ? "auf" : "zu"}`;
+    return "";
+  }
+  if (eep === "H5-3F-7F") {
+    const cmd = { 0: "Stopp", 1: "Auf", 2: "Zu" }[d.command];
+    return cmd ? `Befehl: ${cmd}${d.command && d.time ? `, ${num(d.time)} s` : ""}` : "";
+  }
+  if (eep === "D5-00-01") return d.contact === undefined ? "" : (d.contact ? "geschlossen" : "offen");
+  if (eep === "A5-07-01") return d.pir_status_on === undefined ? "" : `${d.pir_status_on ? "Signal" : "kein Signal"}${d.support_voltage ? ` · Batterie ${num(d.support_voltage, 2)} V` : ""}`;
+  if (eep.startsWith("A5-04")) {
+    return [d.temperature !== undefined ? `${num(d.temperature)} °C` : "", d.humidity !== undefined ? `${num(d.humidity, 0)} % Feuchte` : ""].filter(Boolean).join(" · ");
+  }
+  if (eep === "A5-13-01") {
+    if (d.identifier !== 1) return "Helligkeit nach Richtung";
+    return [`${num(d.temperature)} °C`, `Wind ${num(d.wind_speed)} m/s`, d.rain_indication ? "Regen" : "trocken"].join(" · ");
+  }
+  return "";
+}
+
+const KINDS = [
+  ["light", "Licht", "mdi:lightbulb-outline"],
+  ["cover", "Rollo", "mdi:window-shutter"],
+  ["switch", "Schalter", "mdi:power-socket-de"],
+  ["button", "Taster", "mdi:gesture-tap-button"],
+  ["smoke", "Rauchmelder", "mdi:smoke-detector-variant"],
+  ["sensor", "Sensor", "mdi:thermometer"],
+  ["climate", "Heizung", "mdi:radiator"],
+];
+
+function kindOf(dev) {
+  if (dev.eep === "F6-05-02") return "smoke";
+  if ((dev.eep || "").startsWith("F6-02")) return dev.device_class === "motion" ? "sensor" : "button";
+  if (["light", "cover", "switch", "climate"].includes(dev.platform)) return dev.platform;
+  return "sensor";
+}
+
+function iconOf(dev, kind) {
+  if (kind === "sensor") {
+    if (dev.device_class === "door") return "mdi:door";
+    if (dev.device_class === "window") return "mdi:window-closed-variant";
+    if (dev.device_class === "motion") return "mdi:motion-sensor";
+    if (dev.eep === "A5-07-01") return "mdi:map-marker-account-outline";
+    if (dev.eep === "A5-13-01") return "mdi:weather-partly-rainy";
+  }
+  return KINDS.find((k) => k[0] === kind)[2];
+}
 
 function positionsText(list) {
   // [1,2,3,5,6,9] -> "1–3, 5–6, 9"
@@ -165,6 +243,7 @@ const STYLE = `
   .empty { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); }
   .err { padding: 24px; color: var(--error-color); }
   :host([narrow]) .hide-narrow { display: none; }
+  :host(:not([narrow])) .only-narrow { display: none; }
   /* reception */
   .pct { display: flex; align-items: center; gap: 8px; justify-content: flex-end; white-space: nowrap; }
   .bar { width: 64px; height: 6px; border-radius: 3px; background: var(--divider-color, #e0e0e0); overflow: hidden; flex: none; }
@@ -185,13 +264,60 @@ const STYLE = `
   .badge.ok { background: rgba(var(--rgb-success-color, 67,160,71), .15); color: var(--success-color, #43a047); }
   .gw.rep { background: rgba(var(--rgb-warning-color, 255,166,0), .15); color: var(--warning-color, #ffa600); }
   .gw.send { background: rgba(var(--rgb-info-color, 3,155,229), .15); color: var(--info-color, #039be5); }
+  .verdict { cursor: pointer; }
+  tr.detail .kv { max-width: 900px; }
+  /* devices */
+  .tilesum { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  :host([narrow]) .tilesum { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .tilesum .card { padding: 12px 16px; margin: 0; }
+  .tilesum .v { font-size: 24px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .tilesum .l { font-size: 13px; color: var(--secondary-text-color); }
+  .warn-t { color: var(--warning-color, #ffa600); }
+  .err-t { color: var(--error-color, #db4437); }
+  .ok-t { color: var(--success-color, #43a047); }
+  .room { display: flex; align-items: baseline; gap: 10px; margin: 24px 4px 10px; font-size: 18px; font-weight: 500; }
+  .room .n { font-size: 13px; font-weight: 400; color: var(--secondary-text-color); }
+  .devs { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  :host([narrow]) .devs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .dev { font: inherit; color: inherit; text-align: left; cursor: pointer; padding: 12px 14px; min-width: 0; display: flex;
+         flex-direction: column; gap: 6px; background: var(--ha-card-background, var(--card-background-color, #fff));
+         border: 1px solid var(--ha-card-border-color, var(--divider-color, #e0e0e0)); border-radius: var(--ha-card-border-radius, 12px); }
+  .dev:hover, .dev:focus-visible { border-color: var(--primary-color); outline: none; }
+  .dev.attn { border-color: var(--warning-color, #ffa600); }
+  .dev.alarm { border-color: var(--error-color, #db4437); }
+  .dev .top { display: flex; gap: 8px; align-items: flex-start; }
+  .dev ha-icon { --mdc-icon-size: 20px; color: var(--secondary-text-color); flex: none; }
+  .dev.on ha-icon { color: var(--state-light-active-color, #ff9800); }
+  .dev .dn { font-size: 14px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
+  .dev .st { font-size: 15px; line-height: 1.35; }
+  .dev .ls { font-size: 12px; color: var(--secondary-text-color); margin-top: auto; }
+  .kinds { display: flex; flex-wrap: wrap; gap: 6px; }
+  .kind { font: inherit; font-size: 13px; border-radius: 16px; padding: 6px 12px; cursor: pointer; color: var(--primary-text-color);
+          border: 1px solid var(--divider-color, #ccc); background: var(--card-background-color, #fff); }
+  .kind[aria-pressed="true"] { background: var(--primary-color); border-color: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center;
+             z-index: 10; padding: 16px; box-sizing: border-box; }
+  .dialog { background: var(--ha-card-background, var(--card-background-color, #fff)); border-radius: 16px; width: 100%; max-width: 600px;
+            max-height: 90vh; overflow: auto; box-sizing: border-box; padding: 20px 24px 24px; outline: none; }
+  :host([narrow]) .overlay { padding: 0; align-items: flex-end; }
+  :host([narrow]) .dialog { border-radius: 16px 16px 0 0; padding: 16px; }
+  .dialog .dh { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 4px; }
+  .dialog h2 { margin: 0; font-size: 20px; font-weight: 500; flex: 1; line-height: 1.3; }
+  .dialog h3 { margin: 20px 0 8px; font-size: 15px; font-weight: 500; }
+  .dialog .big { font-size: 17px; margin: 0 0 16px; }
+  .dialog .note { font-size: 14px; line-height: 1.5; margin: 0 0 16px; }
+  .dialog .kv { overflow-wrap: anywhere; }
+  .hist { display: grid; grid-template-columns: max-content 1fr max-content; gap: 6px 14px; font-size: 13px; }
+  .hist .g { color: var(--secondary-text-color); }
+  .dialog .acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
   /* bus */
   .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 16px; }
   :host([narrow]) .tiles { padding: 8px; }
   :host([narrow]) .tile .pos .mono { display: none; }
   :host([narrow]) .bar { display: none; }
   :host([narrow]) .pct .n { min-width: 0; }
-  :host([narrow]) .name { max-width: 150px; }
+  :host([narrow]) .name { max-width: 130px; }
+  :host([narrow]) .via { white-space: normal; }
   :host([narrow]) .card-head { flex-wrap: wrap; }
   :host([narrow]) .cfg { display: none; }
   :host([narrow]) td, :host([narrow]) th { padding-left: 6px; padding-right: 6px; }
@@ -218,7 +344,11 @@ class EltakoMonitorPanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._tab = "gateways";
+    this._tab = "devices";
+    this._devices = null;
+    this._devFilter = { text: "", kind: "" };
+    this._devOpen = null;
+    this._recOpen = new Set();
     this._overview = null;
     this._reception = null;
     this._bus = null;
@@ -239,6 +369,10 @@ class EltakoMonitorPanel extends HTMLElement {
     this._hass = hass;
     if (this._menuButton) { this._menuButton.hass = hass; }
     if (first) this._start();
+    else if (this._tab === "devices" && this._devices && !this._devTimer) {
+      // live states, at most 2x per second
+      this._devTimer = setTimeout(() => { this._devTimer = null; this._renderDeviceList(); this._renderDialog(); }, 500);
+    }
   }
   get hass() { return this._hass; }
 
@@ -262,6 +396,8 @@ class EltakoMonitorPanel extends HTMLElement {
     clearInterval(this._timer);
     clearInterval(this._detailTimer);
     clearInterval(this._tick);
+    clearTimeout(this._devTimer);
+    this._devTimer = null;
     if (this._unsub) { this._unsub.then((u) => u && u()).catch(() => {}); this._unsub = null; }
     this._connected = false;
   }
@@ -286,6 +422,7 @@ class EltakoMonitorPanel extends HTMLElement {
       this._unsub = null;
     }
     this._render();
+    this._loadDetail();
   }
 
   async _loadOverview() {
@@ -303,7 +440,14 @@ class EltakoMonitorPanel extends HTMLElement {
   async _loadDetail() {
     if (!this._hass) return;
     try {
-      if (this._tab === "reception") {
+      if (this._tab === "devices") {
+        [this._devices, this._reception] = await Promise.all([
+          this._hass.callWS({ type: "eltako/monitor/devices" }),
+          this._hass.callWS({ type: "eltako/monitor/reception" }),
+        ]);
+        this._renderDeviceList();
+        this._renderDialog();
+      } else if (this._tab === "reception") {
         this._reception = await this._hass.callWS({ type: "eltako/monitor/reception" });
         this._renderReceptionTable();
       } else if (this._tab === "bus") {
@@ -342,12 +486,14 @@ class EltakoMonitorPanel extends HTMLElement {
         <div class="live" id="live"></div>
       </div>
       <div class="tabs" role="tablist">
+        <button class="tab" role="tab" data-tab="devices">Geräte</button>
         <button class="tab" role="tab" data-tab="gateways">Gateways</button>
         <button class="tab" role="tab" data-tab="telegrams">Telegramme</button>
         <button class="tab" role="tab" data-tab="reception">Empfang</button>
         <button class="tab" role="tab" data-tab="bus">Bus</button>
       </div>
-      <div class="content" id="content"></div>`;
+      <div class="content" id="content"></div>
+      <div id="dialog"></div>`;
     const menu = document.createElement("ha-menu-button");
     menu.hass = this._hass;
     menu.narrow = this._narrow;
@@ -355,6 +501,7 @@ class EltakoMonitorPanel extends HTMLElement {
     this._menuButton = menu;
     this.shadowRoot.querySelectorAll(".tab").forEach((b) =>
       b.addEventListener("click", () => { this._tab = b.dataset.tab; this._render(); this._loadDetail(); }));
+    this.shadowRoot.addEventListener("keydown", (e) => { if (e.key === "Escape" && this._devOpen) this._closeDialog(); });
     this._render();
   }
 
@@ -363,7 +510,9 @@ class EltakoMonitorPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll(".tab").forEach((b) =>
       b.setAttribute("aria-selected", String(b.dataset.tab === this._tab)));
     this._renderHeader();
-    if (this._tab === "gateways") this._renderGateways();
+    if (this._tab !== "devices" && this._devOpen) this._closeDialog();
+    if (this._tab === "devices") this._renderDevices();
+    else if (this._tab === "gateways") this._renderGateways();
     else if (this._tab === "telegrams") this._renderTelegrams();
     else if (this._tab === "reception") this._renderReception();
     else this._renderBus();
@@ -380,6 +529,238 @@ class EltakoMonitorPanel extends HTMLElement {
   _content(tab) {
     const c = this.shadowRoot && this.shadowRoot.getElementById("content");
     return c && this._tab === tab ? c : null;
+  }
+
+  // ------------------------------------------------------------- devices
+
+  _state(id) { return this._hass && this._hass.states[id]; }
+
+  _fmtState(st) {
+    try { return this._hass.formatEntityState(st); }
+    catch (e) { return `${st.state}${st.attributes.unit_of_measurement ? ` ${st.attributes.unit_of_measurement}` : ""}`; }
+  }
+
+  // {text, on, level} - level: "" | "warn" | "alarm"
+  _deviceState(dev) {
+    const kind = kindOf(dev);
+    const states = dev.entities.map((id) => this._state(id)).filter(Boolean);
+    const domain = (d) => states.find((s) => s.entity_id.startsWith(`${d}.`));
+    const cls = (c) => states.find((s) => s.attributes.device_class === c);
+    const gone = states.length > 0 && states.every((s) => s.state === "unavailable");
+    const problem = dev.problem ? "warn" : "";
+
+    if (kind === "smoke") {
+      const smoke = cls("smoke"), battery = cls("battery");
+      if (smoke && smoke.state === "on") return { text: "Alarm", level: "alarm" };
+      if (battery && battery.state === "on") return { text: "Batterie schwach", level: "warn" };
+      if (dev.problem) return { text: "Meldet sich nicht", level: "warn" };
+      return dev.last ? { text: "Ruhe", level: "" } : { text: "Noch keine Meldung", level: "" };
+    }
+    if (gone) return { text: "Nicht verfügbar", level: "warn" };
+    if (kind === "button") {
+      const m = dev.last_telegram ? meaning(dev.last_telegram) : "";
+      return { text: m ? `Zuletzt ${m.replace(" gedrückt", "")}` : (dev.last ? "–" : "Noch nicht gedrückt"), level: "" };
+    }
+    const main = ["light", "cover", "switch", "climate"].includes(kind) ? domain(kind) : null;
+    if (main) {
+      if (["unknown", "unavailable"].includes(main.state)) return { text: "Zustand unbekannt", level: "" };
+      if (kind === "cover") {
+        const pos = main.attributes.current_position;
+        if (main.state === "opening") return { text: "Fährt auf", level: "" };
+        if (main.state === "closing") return { text: "Fährt zu", level: "" };
+        if (main.state === "closed") return { text: "Geschlossen", level: "" };
+        return { text: pos === undefined || pos === null || pos === 100 ? "Offen" : `Offen, ${Math.round(pos)} %`, level: "" };
+      }
+      if (kind === "climate") return { text: this._fmtState(main), level: "" };
+      const b = main.attributes.brightness;
+      const on = main.state === "on";
+      return { text: on ? (b ? `An, ${Math.round(b / 2.55)} %` : "An") : "Aus", on, level: "" };
+    }
+    if (dev.eep === "A5-07-01") {
+      const p = states.find((s) => s.entity_id.startsWith("binary_sensor.") && ["presence", "occupancy", "motion"].includes(s.attributes.device_class))
+        || states.find((s) => s.entity_id.includes("presence"));
+      if (p && ["on", "off"].includes(p.state)) return { text: p.state === "on" ? "Anwesend" : "Abwesend", level: "" };
+    }
+    const order = ["temperature", "humidity", "wind_speed", "illuminance"];
+    const values = states.filter((s) => s.attributes.unit_of_measurement && !["unknown", "unavailable"].includes(s.state))
+      .sort((a, b) => ((order.indexOf(a.attributes.device_class) + 9) % 9) - ((order.indexOf(b.attributes.device_class) + 9) % 9));
+    if (values.length) return { text: values.slice(0, 2).map((s) => this._fmtState(s)).join(" · "), level: problem };
+    const bin = domain("binary_sensor");
+    if (bin && ["on", "off"].includes(bin.state)) {
+      if (["door", "window", "opening", "garage_door"].includes(bin.attributes.device_class)) return { text: bin.state === "on" ? "Offen" : "Geschlossen", level: problem };
+      if (bin.attributes.device_class === "motion") return { text: bin.state === "on" ? "Bewegung" : "Keine Bewegung", level: problem };
+      return { text: this._fmtState(bin), level: problem };
+    }
+    return { text: dev.last ? "–" : "Noch keine Meldung", level: problem };
+  }
+
+  _renderDevices() {
+    const c = this._content("devices");
+    if (!c) return;
+    const f = this._devFilter;
+    c.innerHTML = `
+      <div class="tilesum" id="dev-sum"></div>
+      <div class="filters">
+        <input type="search" id="d-text" placeholder="Gerät, Raum oder Adresse …" aria-label="Geräte suchen" value="${esc(f.text)}">
+        <div class="kinds" id="d-kinds"></div>
+      </div>
+      <div id="dev-list"><div class="empty">Lade …</div></div>`;
+    this._devHtml = "";
+    c.querySelector("#d-text").addEventListener("input", (e) => { this._devFilter.text = e.target.value; this._renderDeviceList(); });
+    c.querySelector("#d-kinds").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-kind]");
+      if (!b) return;
+      this._devFilter.kind = b.dataset.kind;
+      this._renderDeviceList();
+    });
+    c.querySelector("#dev-list").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-key]");
+      if (b) this._openDialog(b.dataset.key);
+    });
+    this._renderDeviceList();
+  }
+
+  _card(x, now) {
+    const { dev, kind, st } = x;
+    const cls = st.level === "alarm" ? "alarm" : (st.level === "warn" ? "attn" : "");
+    const tcls = st.level === "alarm" ? "err-t" : (st.level === "warn" ? "warn-t" : "");
+    const last = dev.last ? `${ago(dev.last, now)}${dev.problem === "silent" ? ", länger als üblich" : ""}`
+      : (dev.problem === "never" ? "noch nie gemeldet" : "noch keine Meldung");
+    return `<button class="dev ${cls} ${st.on ? "on" : ""}" data-key="${esc(dev.key)}">
+        <span class="top"><ha-icon icon="${iconOf(dev, kind)}"></ha-icon><span class="dn">${esc(dev.name)}</span></span>
+        <span class="st ${tcls}">${esc(st.text)}</span>
+        <span class="ls">${esc(last)}</span></button>`;
+  }
+
+  _renderDeviceList() {
+    const c = this._content("devices");
+    const list = c && c.querySelector("#dev-list");
+    if (!list || !this._devices) return;
+    const now = Date.now() / 1000;
+    const all = this._devices.devices.map((dev) => ({ dev, kind: kindOf(dev), st: this._deviceState(dev) }));
+    const attention = all.filter((x) => x.st.level);
+    const midnight = new Date().setHours(0, 0, 0, 0) / 1000;
+    const gws = (this._overview && this._overview.gateways) || [];
+    const up = gws.filter((g) => g.connected).length;
+    const sum = (v, l, cl = "") => `<div class="card"><div class="v ${cl}">${v}</div><div class="l">${l}</div></div>`;
+    c.querySelector("#dev-sum").innerHTML =
+      sum(fmt(all.length), "Geräte") +
+      sum(`${up} / ${gws.length}`, "Gateways verbunden", up === gws.length ? "ok-t" : "err-t") +
+      sum(fmt(all.filter((x) => x.dev.last >= midnight).length), "heute gemeldet") +
+      sum(fmt(attention.length), "bitte prüfen", attention.length ? "warn-t" : "");
+
+    const f = this._devFilter;
+    const kinds = KINDS.filter((k) => all.some((x) => x.kind === k[0]));
+    const kindHtml = [["", "Alle"], ...kinds].map(([k, label]) =>
+      `<button class="kind" data-kind="${k}" aria-pressed="${f.kind === k}">${label}${k ? ` ${all.filter((x) => x.kind === k).length}` : ""}</button>`).join("");
+    const kindEl = c.querySelector("#d-kinds");
+    if (kindEl.dataset.html !== kindHtml) { kindEl.innerHTML = kindHtml; kindEl.dataset.html = kindHtml; }
+
+    const t = f.text.trim().toLowerCase();
+    const match = (x) => (!f.kind || x.kind === f.kind) &&
+      (!t || [x.dev.name, x.dev.area || "Ohne Raum", x.dev.address, x.dev.eep].some((v) => v && v.toLowerCase().includes(t)));
+    const byName = (a, b) => a.dev.name.localeCompare(b.dev.name, "de");
+    const shown = all.filter(match);
+    const rooms = new Map();
+    for (const x of shown) {
+      const room = x.dev.area || "";
+      if (!rooms.has(room)) rooms.set(room, []);
+      rooms.get(room).push(x);
+    }
+    const kindPos = (x) => KINDS.findIndex((k) => k[0] === x.kind);
+    const section = (title, items) => `
+      <div class="room">${esc(title)}<span class="n">${items.length} ${items.length === 1 ? "Gerät" : "Geräte"}</span></div>
+      <div class="devs">${items.map((x) => this._card(x, now)).join("")}</div>`;
+    const check = shown.filter((x) => x.st.level).sort(byName);
+    let html = check.length ? section("Bitte prüfen", check) : "";
+    html += [...rooms.entries()]
+      .sort((a, b) => (a[0] === "") - (b[0] === "") || a[0].localeCompare(b[0], "de"))
+      .map(([room, items]) => section(room || "Ohne Raum", items.sort((a, b) => kindPos(a) - kindPos(b) || byName(a, b)))).join("");
+    if (!html) html = `<div class="empty">Kein Gerät für diese Auswahl.</div>`;
+    if (html === this._devHtml) return;      // nothing changed: keep focus and hover
+    const focus = this.shadowRoot.activeElement && this.shadowRoot.activeElement.dataset.key;
+    this._devHtml = html;
+    list.innerHTML = html;
+    if (focus && !this._devOpen) { const el = [...list.querySelectorAll("[data-key]")].find((e) => e.dataset.key === focus); if (el) el.focus({ preventScroll: true }); }
+  }
+
+  _openDialog(key) {
+    this._devOpen = key;
+    const host = this.shadowRoot.getElementById("dialog");
+    host.innerHTML = `<div class="overlay"><div class="dialog" role="dialog" aria-modal="true" aria-label="Gerätedetails" tabindex="-1"></div></div>`;
+    host.querySelector(".overlay").addEventListener("click", (e) => {
+      if (e.target.classList.contains("overlay") || e.target.closest("[data-close]")) { this._closeDialog(); return; }
+      const dev = this._devices.devices.find((d) => d.key === this._devOpen);
+      if (e.target.closest("[data-ha]")) {
+        history.pushState(null, "", `/config/devices/device/${dev.device_id}`);
+        window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+      } else if (e.target.closest("[data-tel]")) {
+        this._filter = { ...this._filter, gw: "", dir: "", text: dev.name, unknown: false };
+        this._tab = "telegrams";
+        this._render();
+      }
+    });
+    this._dlgHtml = "";
+    this._renderDialog();
+    host.querySelector(".dialog").focus();
+  }
+
+  _closeDialog() {
+    const key = this._devOpen;
+    this._devOpen = null;
+    this.shadowRoot.getElementById("dialog").innerHTML = "";
+    const el = [...this.shadowRoot.querySelectorAll(".dev")].find((e) => e.dataset.key === key);
+    if (el) el.focus({ preventScroll: true });
+  }
+
+  _renderDialog() {
+    const box = this.shadowRoot && this.shadowRoot.querySelector("#dialog .dialog");
+    if (!box || !this._devOpen || !this._devices) return;
+    const dev = this._devices.devices.find((d) => d.key === this._devOpen);
+    if (!dev) { this._closeDialog(); return; }
+    const now = Date.now() / 1000;
+    const st = this._deviceState(dev);
+    const senderKey = dev.sender ? `${dev.gw}:${dev.sender}` : null;
+    const seen = new Set();
+    const hist = [];
+    for (const r of this._rows.slice().reverse()) {          // one line per event
+      if ((r.key !== dev.key && r.key !== senderKey) || (r.event && seen.has(r.event))) continue;
+      if (r.event) seen.add(r.event);
+      hist.push(r);
+    }
+    hist.reverse();
+    const rec = this._reception && this._reception.devices.find((d) => d.key === dev.key);
+    const v = rec ? this._verdict(rec) : null;
+    let note = "";
+    if (dev.problem === "silent") note = `Dieses Gerät meldet sich normalerweise öfter. Prüfe Batterie, Stromversorgung und Reichweite.`;
+    if (dev.problem === "never") note = `Seit das Panel beobachtet, kam von dieser Adresse nichts an. Prüfe Adresse und Gateway in der Konfiguration, danach Batterie und Reichweite.`;
+    const html = `
+      <div class="dh"><h2>${esc(dev.name)}</h2><button class="btn" data-close>Schließen</button></div>
+      <p class="big ${st.level === "alarm" ? "err-t" : (st.level ? "warn-t" : "")}">${esc(st.text)}</p>
+      ${note ? `<p class="note">${note}</p>` : ""}
+      <div class="kv">
+        <span class="k">Zuletzt gemeldet</span><span>${dev.last ? `${esc(new Date(dev.last * 1000).toLocaleString("de-DE"))} (${ago(dev.last, now)})` : "noch keine Meldung"}</span>
+        <span class="k">Raum</span><span>${esc(dev.area || "nicht zugeordnet")}</span>
+        <span class="k">Adresse</span><span class="mono">${esc(dev.address)}</span>
+        ${dev.sender ? `<span class="k">Sender-Adresse</span><span class="mono">${esc(dev.sender)}</span>` : ""}
+        <span class="k">EEP</span><span>${esc(dev.eep || "–")}</span>
+        <span class="k">Gateway</span><span>${esc(dev.gw_name)}</span>
+        <span class="k">Empfang</span><span>${v ? `${esc(v.label)}, ${esc(v.why)}` : "noch keine Telegramme gezählt"}</span>
+      </div>
+      <h3>Letzte Telegramme</h3>
+      ${hist.length ? `<div class="hist">${hist.slice(0, 10).map((r) => `
+        <span class="mono">${clock(r.ts).slice(0, 8)}</span><span>${esc(meaning(r) || r.data || "")}</span><span class="g">${r.dir === "tx" ? "gesendet" : esc(r.gw_name)}</span>`).join("")}</div>`
+        : `<p class="hint" style="margin:0">Keine unter den letzten ${MAX_ROWS} Telegrammen.</p>`}
+      <div class="acts">
+        ${dev.device_id ? `<button class="btn" data-ha>In Home Assistant öffnen</button>` : ""}
+        <button class="btn" data-tel>Alle Telegramme</button>
+      </div>`;
+    if (html === this._dlgHtml) return;
+    const active = this.shadowRoot.activeElement;
+    const sel = active && ["data-close", "data-ha", "data-tel"].find((a) => active.hasAttribute(a));
+    this._dlgHtml = html;
+    box.innerHTML = html;
+    if (sel) { const el = box.querySelector(`[${sel}]`); if (el) el.focus({ preventScroll: true }); }
   }
 
   // ------------------------------------------------------------ gateways
@@ -518,7 +899,7 @@ class EltakoMonitorPanel extends HTMLElement {
       this._renderHeader();
     });
     c.querySelector("#clear").addEventListener("click", async () => {
-      try { await this._hass.callWS({ type: "eltako/monitor/clear" }); } catch (e) { /* ignore */ }
+      try { await this._hass.callWS({ type: "eltako/monitor/clear", scope: "telegrams" }); } catch (e) { /* ignore */ }
       this._rows = []; this._pausedBuffer = []; this._expanded.clear();
       this._renderTable(); this._loadOverview();
     });
@@ -549,7 +930,7 @@ class EltakoMonitorPanel extends HTMLElement {
       (!f.gw || String(r.gw) === String(f.gw)) &&
       (!f.dir || r.dir === f.dir) &&
       (!f.unknown || (r.dir === "rx" && r.address && !r.known)) &&
-      (!t || [r.address, r.name, r.type, r.gw_name, r.data, r.eep, r.bus_address].some((v) => v && String(v).toLowerCase().includes(t)));
+      (!t || [r.address, r.name, r.type, r.gw_name, r.data, r.eep, r.bus_address, meaning(r)].some((v) => v && String(v).toLowerCase().includes(t)));
     return this._events().filter((g) => g.members.some(match));
   }
 
@@ -607,10 +988,10 @@ class EltakoMonitorPanel extends HTMLElement {
           ${multiGw ? `<td class="hide-narrow">${this._gwChips(g)}</td>` : ""}
           <td class="dir ${r.dir}" title="${r.dir === "rx" ? "empfangen" : "gesendet"}">${r.dir === "rx" ? "↓" : "↑"}</td>
           <td class="mono">${best.address ? esc(best.address) : (r.position !== null && r.position !== undefined ? `Pos. ${esc(r.position)}` : "–")}</td>
-          <td>${this._nameCell(best)}</td>
+          <td>${this._nameCell(best)}${meaning(best) ? `<span class="via only-narrow">${esc(meaning(best))}</span>` : ""}</td>
           <td class="hide-narrow">${esc(r.type)}</td>
           <td class="mono hide-narrow">${esc(r.data || "")}</td>
-          <td class="dec hide-narrow">${esc(decodedText(best.decoded))}</td>
+          <td class="hide-narrow">${meaning(best) ? esc(meaning(best)) : `<span class="dec">${esc(decodedText(best.decoded))}</span>`}</td>
         </tr>`;
       if (!open) return main;
       const members = g.members.map((m) => `
@@ -630,7 +1011,7 @@ class EltakoMonitorPanel extends HTMLElement {
       <table>
         <thead><tr>
           <th>Zeit</th>${multiGw ? `<th class="hide-narrow">Empfangen über</th>` : ""}<th></th><th>Adresse</th><th>Gerät</th>
-          <th class="hide-narrow">Typ</th><th class="hide-narrow">Daten</th><th class="hide-narrow">Dekodiert</th>
+          <th class="hide-narrow">Typ</th><th class="hide-narrow">Daten</th><th class="hide-narrow">Bedeutung</th>
         </tr></thead>
         <tbody>${body}</tbody>
       </table>
@@ -645,25 +1026,36 @@ class EltakoMonitorPanel extends HTMLElement {
 
   // ----------------------------------------------------------- reception
 
+  // Verdict on the reception of a device; counts instead of percentages.
+  _verdict(dev) {
+    const radio = dev.radio_events || 0;
+    const sig = Object.values(dev.signal || {}).map((x) => x.direct && x.direct.avg).filter((x) => x !== undefined && x !== null);
+    const best = sig.length ? Math.max(...sig) : null;
+    if (dev.echo) return { id: "echo", cls: "", label: "Eigener Befehl", why: "zurückgehört" };
+    if (!dev.radio) return { id: "bus", cls: "", label: "Nur Bus", why: "kein Funk beteiligt" };
+    if (dev.events < MIN_EVENTS) return { id: "few", cls: "", label: "Zu wenig Daten", why: `erst ${fmt(dev.events)} von mindestens ${MIN_EVENTS} Telegrammen` };
+    if (!radio) return { id: "few", cls: "", label: "Nicht beurteilbar", why: "kommt nur über den Bus an" };
+    if (dev.repeated_only / radio >= 0.05) return { id: "need", cls: "need", label: "Repeater nötig", why: `${fmt(dev.repeated_only)} von ${fmt(radio)} kamen nur über den Repeater` };
+    if (best !== null && best < -85) return { id: "weak", cls: "need", label: "Schwach", why: `im Mittel ${dbmText(best)}` };
+    return { id: "good", cls: "ok", label: "Gut", why: best !== null ? `im Mittel ${dbmText(best)}` : "direkt empfangen" };
+  }
+
   _renderReception() {
     const c = this._content("reception");
     if (!c) return;
     const f = this._recFilter;
     c.innerHTML = `
-      <p class="intro">Wie viele Telegramme jedes Geräts an welchem Gateway angekommen sind, direkt oder über einen Repeater,
-        und mit welcher Signalstärke (nur Funk-Gateways wie der USB300 messen sie). Ein Telegramm, das mehrere Gateways
-        empfangen, zählt einmal. „Repeater nötig“ heißt: Kein Gateway hat das Telegramm direkt empfangen.
-        Gezählt wird seit dem Start von Home Assistant.</p>
-      <div class="summary" id="rec-summary"></div>
+      <p class="intro">Welches Gateway wie viele Telegramme eines Geräts gehört hat. Ein Telegramm, das kein Gateway empfängt,
+        taucht hier nicht auf: Vergleiche bei einem Test deshalb die Zahl der Telegramme mit der Zahl deiner Auslösungen.
+        Tippe auf eine Zeile für Signalstärke und Repeater.</p>
+      <p class="intro" id="rec-since"></p>
       <div class="filters">
-        <input type="search" id="r-text" placeholder="Gerät oder Adresse …" value="${esc(f.text)}">
+        <input type="search" id="r-text" placeholder="Gerät oder Adresse …" aria-label="Gerät suchen" value="${esc(f.text)}">
         <select id="r-kind" aria-label="Auswahl">
-          <option value="" ${!f.kind ? "selected" : ""}>Alle Geräte</option>
-          <option value="radio" ${f.kind === "radio" ? "selected" : ""}>Nur Funkgeräte</option>
-          <option value="repeater" ${f.kind === "repeater" ? "selected" : ""}>Mit Repeater-Empfang</option>
-          <option value="need" ${f.kind === "need" ? "selected" : ""}>Repeater nötig</option>
-          <option value="multi" ${f.kind === "multi" ? "selected" : ""}>Mehrere Gateways</option>
+          ${[["", "Alle Geräte"], ["radio", "Nur Funkgeräte"], ["need", "Repeater nötig"], ["weak", "Schwach"], ["few", "Zu wenig Daten"]].map(([k, l]) =>
+            `<option value="${k}" ${f.kind === k ? "selected" : ""}>${l}</option>`).join("")}
         </select>
+        <button class="btn" id="r-reset">Zählung neu starten</button>
       </div>
       <div class="card"><div class="table-wrap" id="rec-table"><div class="empty">Lade …</div></div></div>`;
     const upd = () => {
@@ -672,83 +1064,68 @@ class EltakoMonitorPanel extends HTMLElement {
     };
     c.querySelector("#r-text").addEventListener("input", upd);
     c.querySelector("#r-kind").addEventListener("change", upd);
+    c.querySelector("#r-reset").addEventListener("click", async () => {
+      try { await this._hass.callWS({ type: "eltako/monitor/clear", scope: "reception" }); } catch (e) { /* shown by the overview */ }
+      this._recOpen.clear();
+      this._loadDetail();
+    });
     this._renderReceptionTable();
   }
 
   _renderReceptionTable() {
     const wrap = this.shadowRoot.getElementById("rec-table");
-    const sum = this.shadowRoot.getElementById("rec-summary");
     if (!wrap || this._tab !== "reception") return;
     const d = this._reception;
-    if (!d) { wrap.innerHTML = `<div class="empty">Lade …</div>`; return; }
+    if (!d) return;
     const now = Date.now() / 1000;
     const gws = d.gateways;
-    const reached = (dev) => gws.filter((g) => (dev.per_gw[g.id] || 0) > 0).length;
-    const usesRep = (dev) => Object.values(dev.repeated || {}).some((n) => n > 0) || Object.values(dev.copies || {}).some((n) => n > 0);
-    const radio = d.devices.filter((dev) => dev.radio && !dev.echo);
-    if (sum) {
-      sum.innerHTML = `
-        <span class="chip neutral">${fmt(d.devices.length)} Geräte</span>
-        <span class="chip neutral">${fmt(radio.length)} Funkgeräte</span>
-        ${gws.length > 1 ? `<span class="chip">${fmt(d.devices.filter((dev) => reached(dev) > 1).length)} an mehreren Gateways</span>` : ""}
-        <span class="chip ${radio.some((dev) => dev.repeated_only) ? "warn" : "neutral"}">${fmt(radio.filter((dev) => dev.repeated_only > 0).length)} brauchen den Repeater</span>
-        <span class="chip neutral">${fmt(radio.filter((dev) => usesRep(dev) && !dev.repeated_only).length)} zusätzlich über Repeater</span>`;
+    const since = this.shadowRoot.getElementById("rec-since");
+    if (since) {
+      const bus = gws.filter((g) => g.is_bus);
+      const rep = !bus.length ? "" : (bus.some((g) => g.repeat_seen)
+        ? " Der FAM14 gibt den Wiederholungszähler auf den Bus weiter."
+        : " Vom FAM14 kam bisher kein Wiederholungszähler. Ob der Repeater nötig ist, wird nur am Funk-Gateway beurteilt.");
+      since.textContent = `Gezählt seit ${new Date(d.since * 1000).toLocaleString("de-DE")}.${rep}`;
     }
     const t = this._recFilter.text.trim().toLowerCase();
     const k = this._recFilter.kind;
-    const list = d.devices.filter((dev) =>
-      (!k || (k === "radio" && dev.radio) || (k === "repeater" && usesRep(dev)) || (k === "need" && dev.repeated_only > 0) || (k === "multi" && reached(dev) > 1)) &&
-      (!t || [dev.name, dev.address, dev.configured_gw_name, ...(dev.addresses || [])].some((v) => v && String(v).toLowerCase().includes(t))))
-      .sort((a, b) => (a.echo - b.echo) || ((a.name || "~").localeCompare(b.name || "~")));
-    if (!list.length) { wrap.innerHTML = `<div class="empty">${d.devices.length ? "Keine Geräte für diesen Filter." : "Noch keine Telegramme von konfigurierten Geräten."}</div>`; return; }
-
-    const cell = (dev, g) => {
-      const n = dev.per_gw[g.id] || 0;
-      if (!n) return `<td><div class="pct none"><span class="n">–</span></div></td>`;
-      const p = Math.round((n / dev.events) * 100);
-      const warn = reached(dev) > 1 && p < 95;
-      const lines = [];
-      const dir = (dev.direct || {})[g.id] || 0, rep = (dev.repeated || {})[g.id] || 0, cop = (dev.copies || {})[g.id] || 0;
+    const list = d.devices.map((dev) => ({ dev, v: this._verdict(dev) })).filter(({ dev, v }) =>
+      (!k || (k === "radio" ? dev.radio && !dev.echo : v.id === k)) &&
+      (!t || [dev.name, dev.address, dev.configured_gw_name].some((x) => x && String(x).toLowerCase().includes(t))))
+      .sort((a, b) => (a.dev.echo - b.dev.echo) || (a.dev.name || "~").localeCompare(b.dev.name || "~", "de"));
+    if (!list.length) { wrap.innerHTML = `<div class="empty">${d.devices.length ? "Keine Geräte für diesen Filter." : "Seit dem Start der Zählung kam noch kein Telegramm an."}</div>`; return; }
+    const detail = (dev) => gws.filter((g) => dev.per_gw[g.id]).map((g) => {
       const sig = (dev.signal || {})[g.id] || {};
-      if (dir + rep > 0) {
-        const parts = [];
-        if (rep) parts.push(`<span class="rep">${Math.round(rep / (dir + rep) * 100)} % nur über Repeater</span>`);
-        else parts.push("direkt");
-        if (sig.direct) parts.push(`<span class="${sigClass(sig.direct.avg)}" title="min ${esc(sig.direct.min)} / max ${esc(sig.direct.max)} dBm">Ø ${esc(dbmText(sig.direct.avg))}</span>`);
-        lines.push(parts.join(" · "));
-        if (cop || sig.repeated) {
-          const rp = [];
-          if (cop) rp.push(`${fmt(cop)} Kopien über Repeater`);
-          if (sig.repeated) rp.push(`<span class="${sigClass(sig.repeated.avg)}">Ø ${esc(dbmText(sig.repeated.avg))}</span>`);
-          lines.push(rp.join(" · "));
-        }
-      }
-      if (dev.delay_ms[g.id] !== undefined) lines.push(`${dev.echo ? "Echo" : "Ø"} +${esc(dev.delay_ms[g.id])} ms`);
-      return `<td><div class="pct"><span class="bar ${warn ? "warn" : ""}"><span style="width:${p}%"></span></span>
-              <span class="n">${p} %</span></div>${lines.map((l) => `<div class="rline">${l}</div>`).join("")}</td>`;
-    };
-    const repCell = (dev) => {
-      if (!dev.radio) return `<span class="sub" title="Bus-Telegramm, kein Funk">Bus</span>`;
-      if (dev.repeated_only > 0) return `<span class="badge need" title="${fmt(dev.repeated_only)} von ${fmt(dev.events)} Telegrammen kamen nur über den Repeater an">nötig · ${Math.round(dev.repeated_only / dev.events * 100)} %</span>`;
-      if (usesRep(dev)) return `<span class="badge ok" title="Kommt auch über den Repeater, aber immer auch direkt an">zusätzlich</span>`;
-      return `<span class="badge">nicht beteiligt</span>`;
-    };
+      const dir = (dev.direct || {})[g.id] || 0, rep = (dev.repeated || {})[g.id] || 0, cop = (dev.copies || {})[g.id] || 0;
+      const parts = [`${fmt(dev.per_gw[g.id])} von ${fmt(dev.events)} Telegrammen`];
+      if (!g.is_bus && dir + rep) parts.push(`${fmt(dir)} direkt, ${fmt(rep)} nur über Repeater, ${fmt(cop)} zusätzlich über Repeater`);
+      if (sig.direct) parts.push(`direkt im Mittel ${dbmText(sig.direct.avg)} (${dbmText(sig.direct.min)} bis ${dbmText(sig.direct.max)})`);
+      if (sig.repeated) parts.push(`über Repeater im Mittel ${dbmText(sig.repeated.avg)}`);
+      if (dev.delay_ms[g.id] !== undefined) parts.push(`im Mittel ${fmt(dev.delay_ms[g.id])} ms später`);
+      return `<span class="k">${esc(g.name)}</span><span>${parts.map(esc).join("<br>")}</span>`;
+    }).join("");
+    const cols = 4 + gws.length;
     wrap.innerHTML = `
       <table>
-        <thead><tr><th>Gerät</th><th class="num" title="Ereignisse">Ereig.</th><th>Repeater</th>
-          ${gws.map((g) => `<th class="num">${esc(g.name)}</th>`).join("")}
+        <thead><tr><th>Gerät</th><th>Empfang</th><th class="num hide-narrow">Telegramme</th>
+          ${gws.map((g) => `<th class="num">${esc(this._narrow ? g.name.replace("Gateway ", "GW ") : g.name)}</th>`).join("")}
           <th class="hide-narrow">Zuletzt</th></tr></thead>
-        <tbody>${list.map((dev) => `
-          <tr>
-            <td><span class="name" title="${esc(dev.name || dev.address)}">${esc(dev.name || `Bus-Position ${dev.address.slice(-2)}`)}${dev.role === "sender" ? ` <span class="sub" style="display:inline">(Sender)</span>` : ""}</span>
-                <span class="via"><span class="mono">${esc(dev.address)}</span><span class="cfg"> · ${dev.echo ? "eigenes Telegramm, zurückgehört" : `konfiguriert an ${esc(dev.configured_gw_name)}`}</span></span></td>
-            <td class="num">${fmt(dev.events)}</td>
-            <td>${repCell(dev)}</td>
-            ${gws.map((g) => cell(dev, g)).join("")}
+        <tbody>${list.map(({ dev, v }) => `
+          <tr class="row" data-key="${esc(dev.key)}">
+            <td><span class="name" title="${esc(dev.name || dev.address)}">${esc(dev.name || `Bus-Position ${dev.address.slice(-2)}`)}</span>
+                <span class="via mono">${esc(dev.address)}</span></td>
+            <td><span class="badge ${v.cls}">${esc(v.label)}</span><span class="via hide-narrow">${esc(v.why)}</span></td>
+            <td class="num hide-narrow">${fmt(dev.events)}</td>
+            ${gws.map((g) => `<td class="num nowrap">${dev.per_gw[g.id] ? `${fmt(dev.per_gw[g.id])} / ${fmt(dev.events)}` : "–"}</td>`).join("")}
             <td class="hide-narrow nowrap">${ago(dev.last, now)}</td>
-          </tr>`).join("")}
+          </tr>${this._recOpen.has(dev.key) ? `<tr class="detail"><td colspan="${cols}"><div class="kv">${detail(dev)}</div></td></tr>` : ""}`).join("")}
         </tbody>
       </table>`;
+    wrap.querySelectorAll("tr.row").forEach((tr) => tr.addEventListener("click", () => {
+      const key = tr.dataset.key;
+      this._recOpen.has(key) ? this._recOpen.delete(key) : this._recOpen.add(key);
+      this._renderReceptionTable();
+    }));
   }
 
   // ----------------------------------------------------------------- bus

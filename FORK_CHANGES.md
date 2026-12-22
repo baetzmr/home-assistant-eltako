@@ -101,6 +101,10 @@ eltako:
   was direkt und was nur über einen Repeater ankommt („Repeater nötig“ / „zusätzlich“ /
   „nicht beteiligt“), dazu die Signalstärke in dBm (USB300). Eigene, zurückgehörte Telegramme
   sind als Echo gekennzeichnet. Die FAM14-Funk-ID wird gespeichert.
+- **Ab beta.4 – Tab „Geräte“:** Alle Geräte als Karten nach Bereich, mit Zustand im Klartext und
+  letzter Meldung. „Bitte prüfen“ zeigt Geräte, die länger still sind als üblich (Rauchmelder
+  25 h, andere Sensoren gelernt; Aktoren, Taster und Tracker nie). Nur Anzeige, kein Schalten.
+  Der Tab „Empfang“ nennt Anzahlen statt Prozente und urteilt erst ab 10 Telegrammen.
 
 Technik: `monitor.py` hält die letzten 1000 Telegramme im Speicher (nichts in der Datenbank).
 Im Bus-Thread wird nur unter einem Lock gezählt und angehängt, ohne I/O und ohne Dekodierung.

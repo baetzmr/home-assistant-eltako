@@ -1,5 +1,22 @@
 # Changes and Feature List
 
+## Version 2.1.0-beta.4
+* Panel, new start tab "Geräte": all configured devices as cards grouped by Home Assistant
+  area, with their state in plain language and the last telegram. Search and filter by
+  kind. A click shows address, EEP, gateway, reception, the last telegrams and a link to
+  the device in Home Assistant. Display only, nothing is switched.
+* "Bitte prüfen": devices that are silent for longer than usual. Smoke detectors: 25 h
+  (as the "Online" sensor). Other sensors: 3x the longest gap of the last days, at least
+  2 h, after one day of learning. Actuators, pushbuttons and presence trackers
+  (A5-07-01) are never judged. Time while Home Assistant is stopped does not count.
+* The last telegram per device is stored (`.storage/eltako_monitor`, every 15 minutes and
+  on shutdown).
+* Telegram list: column "Bedeutung" in plain language; all decoded fields in the details.
+* Tab "Empfang": one verdict per device and counts instead of percentages, no verdict
+  below 10 telegrams. "Repeater nötig" is judged by radio gateways only, because it is not
+  certain that the FAM14 passes the repeater counter on to the bus. Own reset button.
+* Clearing the telegram list no longer resets the reception counters.
+
 ## Version 2.1.0-beta.3
 * Panel, tab "Empfang": repeater analysis. The repeater counter in the status byte of
   radio telegrams shows per device and gateway what arrives directly and what only via a
